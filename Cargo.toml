@@ -8,7 +8,10 @@ members  = [
   "platform-indicators",
   "relationship-notifier",
   "reviewdb",
+  "shader-background",
 ]
+# A native library for Discord's own process, built for desktop targets on its own.
+exclude  = [ "shader-background/native" ]
 resolver = "3"
 
 [workspace.package]
@@ -17,7 +20,7 @@ publish = false
 
 [workspace.dependencies]
 # The SDK and plugin-pack come from this sunbird commit (CI reads the rev from here).
-sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "8dd2be1b3b9e7e00ed3c3cae5d962a0670f0edb2" }
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
 
 [profile.release]
 codegen-units = 1

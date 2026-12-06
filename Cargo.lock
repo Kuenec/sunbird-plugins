@@ -249,9 +249,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "shader-background"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "sunbird-sdk"
 version = "0.7.1"
-source = "git+https://github.com/sunbird-tools/sunbird?rev=8dd2be1b3b9e7e00ed3c3cae5d962a0670f0edb2#8dd2be1b3b9e7e00ed3c3cae5d962a0670f0edb2"
+source = "git+https://github.com/sunbird-tools/sunbird?rev=ad03d8db1b5c075e0254d4c4a801d752c4f7d028#ad03d8db1b5c075e0254d4c4a801d752c4f7d028"
 dependencies = [
  "sunbird-sdk-macros",
  "talc",
@@ -261,7 +268,7 @@ dependencies = [
 [[package]]
 name = "sunbird-sdk-macros"
 version = "0.7.1"
-source = "git+https://github.com/sunbird-tools/sunbird?rev=8dd2be1b3b9e7e00ed3c3cae5d962a0670f0edb2#8dd2be1b3b9e7e00ed3c3cae5d962a0670f0edb2"
+source = "git+https://github.com/sunbird-tools/sunbird?rev=ad03d8db1b5c075e0254d4c4a801d752c4f7d028#ad03d8db1b5c075e0254d4c4a801d752c4f7d028"
 dependencies = [
  "proc-macro2",
  "quote",

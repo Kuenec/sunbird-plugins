@@ -1,0 +1,50 @@
+[package]
+name    = "shader-background-native"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Built on its own: the plugins around it are wasm, this runs inside Discord.
+[workspace]
+
+[lib]
+crate-type = [ "cdylib" ]
+
+[target.'cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+base64     = "0.23"
+naga       = { features = [ "wgsl-in" ], version = "30" }
+png        = "0.18"
+serde      = { features = [ "derive" ], version = "1" }
+serde_json = "1"
+zune-core  = "0.5"
+zune-jpeg  = "0.5"
+
+[target.'cfg(windows)'.dependencies]
+naga         = { features = [ "hlsl-out" ], version = "30" }
+iced-x86     = { default-features = false, features = [ "decoder", "instr_info", "intel", "std" ], version = "1.22" }
+# Sunbird's index and image readers, the same crates its locators use.
+phoenix-hook = { git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
+phoenix-sigs = { git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+naga = { features = [ "spv-out" ], version = "30" }
+libc = "0.2"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+naga = { features = [ "msl-out" ], version = "30" }
+libc = "0.2"
+
+[target.'cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))'.dev-dependencies]
+naga = { features = [ "msl-out", "spv-out" ], version = "30" }
+
+# `file` reads a Discord executable from disk for the locator check in
+# `src/locate.rs`.
+[target.'cfg(windows)'.dev-dependencies]
+phoenix-sigs = { features = [ "file" ], git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
+
+[profile.release]
+codegen-units = 1
+lto           = true
+strip         = true
+# Every export and detour catches panics, which needs unwinding.
+panic = "unwind"

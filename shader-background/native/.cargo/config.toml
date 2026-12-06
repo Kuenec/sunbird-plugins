@@ -1,0 +1,5 @@
+# The plugins' config one folder up builds wasm; this library runs in Discord.
+# Its `[unstable] build-std` only applies on nightly, so build with stable:
+#   cargo +stable-x86_64-pc-windows-gnu build --release
+[build]
+target = "x86_64-pc-windows-gnu"
