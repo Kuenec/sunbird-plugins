@@ -53,7 +53,7 @@ jobs:
           for file in *.wasm; do
             jq -n --arg name "${file%.wasm}" \
               --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$file" \
-              --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" '{name, url, sha256}'
+              --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" '{$name, $url, $sha256}'
           done | jq -s . > external.json
           cat external.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
