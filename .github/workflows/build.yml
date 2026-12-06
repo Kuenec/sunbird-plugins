@@ -18,12 +18,102 @@ env:
   BINARYEN: version_133
 
 jobs:
+  native:
+    name: native (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: dll
+            rustflags: -C target-feature=+crt-static
+          - platform: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: so
+            rustflags: ""
+          - platform: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            ext: dylib
+            rustflags: ""
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component clippy --target ${{ matrix.target }}
+      - name: Find native plugin workspaces
+        id: native
+        run: |
+          workspaces=""
+          for manifest in */native/Cargo.toml; do
+            [ -f "$manifest" ] || continue
+            workspaces+="${manifest%/Cargo.toml}"$'\n'
+          done
+          {
+            echo "workspaces<<EOF"
+            printf '%s' "$workspaces"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: steps.native.outputs.workspaces != ''
+        with:
+          workspaces: ${{ steps.native.outputs.workspaces }}
+          key: native-${{ matrix.platform }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Clippy, test, and build native libraries
+        if: steps.native.outputs.workspaces != ''
+        env:
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+          EXT: ${{ matrix.ext }}
+          RELEASE_RUSTFLAGS: ${{ matrix.rustflags }}
+        run: |
+          set -euo pipefail
+          for manifest in */native/Cargo.toml; do
+            [ -f "$manifest" ] || continue
+            dir="${manifest%/Cargo.toml}"
+            plugin="${dir%/native}"
+            (
+              cd "$dir"
+              cargo +stable clippy --locked --target "$TARGET" --all-targets -- -D warnings
+              cargo +stable test --locked --target "$TARGET"
+              RUSTFLAGS="$RELEASE_RUSTFLAGS" cargo +stable build --locked --release --target "$TARGET"
+              shopt -s nullglob
+              libs=("target/$TARGET/release/"*."$EXT")
+              if [ "${#libs[@]}" -ne 1 ]; then
+                echo "expected 1 .$EXT in $dir/target/$TARGET/release, found ${#libs[@]}" >&2
+                exit 1
+              fi
+              mkdir -p "$RUNNER_TEMP/native/$plugin"
+              cp "${libs[0]}" "$RUNNER_TEMP/native/$plugin/$PLATFORM.$EXT"
+            )
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.native.outputs.workspaces != ''
+        with:
+          name: native-${{ matrix.platform }}
+          path: ${{ runner.temp }}/native
+          if-no-files-found: error
+
   build:
+    needs: native
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: native-*
+          path: native-dist
+          merge-multiple: true
       # Reads rust-toolchain.toml.
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -44,11 +134,30 @@ jobs:
           rev=$(grep -oP 'sunbird-sdk = \{ git = "[^"]+", rev = "\K[0-9a-f]+' Cargo.toml)
           cd "$RUNNER_TEMP"
           cargo install --locked --git https://github.com/sunbird-tools/sunbird --rev "$rev" plugin-pack
-      - run: plugin-pack $(dirname */Cargo.toml) --out dist
+      - name: Pack plugins
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          for file in native-dist/*/*; do
+            [ -f "$file" ] || continue
+            plugin="$(basename "$(dirname "$file")")"
+            platform_ext="$(basename "$file")"
+            platform="${platform_ext%.*}"
+            asset="$plugin-$platform_ext"
+            prefix="$(printf '%s_NATIVE_%s' "$plugin" "$platform" | tr 'a-z-' 'A-Z_')"
+            export "${prefix}_URL=$base/$asset"
+            export "${prefix}_SHA256=$(sha256sum "$file" | cut -d' ' -f1)"
+          done
+          plugin-pack $(dirname */Cargo.toml) --out dist
       - name: Write external.json
         env:
           TAG: ${{ github.ref_name }}
         run: |
+          set -euo pipefail
+          shopt -s nullglob
           cd dist
           for file in *.wasm; do
             jq -n --arg name "${file%.wasm}" \
@@ -56,6 +165,11 @@ jobs:
               --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" '{$name, $url, $sha256}'
           done | jq -s . > external.json
           cat external.json
+          for file in ../native-dist/*/*; do
+            [ -f "$file" ] || continue
+            plugin="$(basename "$(dirname "$file")")"
+            cp "$file" "$plugin-$(basename "$file")"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: plugins
@@ -77,6 +191,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          shopt -s nullglob
           {
             echo "Entries for sunbird's \`web/external.json\`:"
             echo
@@ -84,4 +199,5 @@ jobs:
             cat dist/external.json
             echo '```'
           } > notes.md
-          gh release create "$TAG" dist/*.wasm dist/external.json --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md
+          assets=(dist/*.wasm dist/*.dll dist/*.so dist/*.dylib dist/external.json)
+          gh release create "$TAG" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md
