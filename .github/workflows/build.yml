@@ -1,0 +1,87 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  BINARYEN: version_133
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Reads rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Install wasm-opt
+        run: |
+          cd "$RUNNER_TEMP"
+          name="binaryen-$BINARYEN-x86_64-linux.tar.gz"
+          curl -fsSLO "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$name"
+          curl -fsSLO "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/$name.sha256"
+          sha256sum -c "$name.sha256"
+          tar xzf "$name"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >> "$GITHUB_PATH"
+      # From outside the repo, so .cargo/config.toml's wasm target and the nightly stay out of it.
+      - name: Install plugin-pack
+        run: |
+          rev=$(grep -oP 'sunbird-sdk = \{ git = "[^"]+", rev = "\K[0-9a-f]+' Cargo.toml)
+          cd "$RUNNER_TEMP"
+          cargo install --locked --git https://github.com/sunbird-tools/sunbird --rev "$rev" plugin-pack
+      - run: plugin-pack $(dirname */Cargo.toml) --out dist
+      - name: Write external.json
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          for file in *.wasm; do
+            jq -n --arg name "${file%.wasm}" \
+              --arg url "https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG/$file" \
+              --arg sha256 "$(sha256sum "$file" | cut -d' ' -f1)" '{name, url, sha256}'
+          done | jq -s . > external.json
+          cat external.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: plugins
+          path: dist
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: plugins
+          path: dist
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          {
+            echo "Entries for sunbird's \`web/external.json\`:"
+            echo
+            echo '```json'
+            cat dist/external.json
+            echo '```'
+          } > notes.md
+          gh release create "$TAG" dist/*.wasm dist/external.json --repo "$GITHUB_REPOSITORY" --title "$TAG" --notes-file notes.md

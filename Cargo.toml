@@ -1,0 +1,27 @@
+[workspace]
+members  = [
+  "fakenitro",
+  "gif-provider-switcher",
+  "keyword-notify",
+  "message-logger",
+  "permissions-viewer",
+  "platform-indicators",
+  "relationship-notifier",
+  "reviewdb",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+# The SDK and plugin-pack come from this sunbird commit (CI reads the rev from here).
+sunbird-sdk = { git = "https://github.com/sunbird-tools/sunbird", rev = "8dd2be1b3b9e7e00ed3c3cae5d962a0670f0edb2" }
+
+[profile.release]
+codegen-units = 1
+lto           = true
+opt-level     = "z"
+panic         = "abort"
+strip         = true
