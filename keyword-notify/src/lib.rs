@@ -66,12 +66,19 @@ const CATCH_UP_NOTIFY_MAX: usize = 3;
 const HISTORY_MAX: usize = 50;
 const SEEN_MAX: usize = 2000;
 const SNIPPET_MAX: usize = 140;
+// A server missing from the list rereads the cache at most this often.
+const GUILD_RELOAD_MS: u64 = 60_000;
+// Plugin requests fail with no session until Discord has made one of its own.
+const API_TRIES: u32 = 3;
+const API_RETRY_MS: u32 = 2_000;
 
 #[derive(Clone, Copy, sunbird_sdk::Tag)]
 enum Hook {
    MessageCreate,
    ReadySupplemental,
    CatchUp,
+   GuildCreate,
+   GuildDelete,
 }
 
 #[derive(Clone, Debug, sunbird_sdk::FromJson, sunbird_sdk::ToJson)]
@@ -108,6 +115,7 @@ struct State {
    keywords:      Vec<Keyword>,
    errors:        Vec<String>,
    guild_names:   BTreeMap<String, String>,
+   guilds_read:   Option<u64>,
    channel_names: HashMap<String, String>,
    seen:          VecDeque<String>,
    subscriptions: Vec<Subscription>,
@@ -426,7 +434,11 @@ fn cell(rows: &Rows, row: usize, column: usize) -> Option<String> {
    }
 }
 
+/// Adds the names in Discord's cache to the ones already known. Desktop reads
+/// only what Discord has checkpointed into the file, so a server joined since
+/// can be missing there while GUILD_CREATE or the API already named it.
 async fn load_guilds() -> Result<(), String> {
+   STATE.with_borrow_mut(|state| state.guilds_read = Some(now()));
    let rows = sql(
       "SELECT k, json_extract(CAST(v AS TEXT), '$.properties.name') AS name FROM guilds".to_owned(),
       Vec::new(),
@@ -438,13 +450,37 @@ async fn load_guilds() -> Result<(), String> {
          Some((id, cell(&rows, row, 1).filter(|name| !name.is_empty())?))
       })
       .collect::<BTreeMap<_, _>>();
-   STATE.with_borrow_mut(|state| state.guild_names = names);
+   STATE.with_borrow_mut(|state| state.guild_names.extend(names));
    Ok(())
 }
 
+async fn reload_guilds() {
+   if let Err(err) = load_guilds().await {
+      write(
+         Level::Warn,
+         &format!("could not read the server list: {err}"),
+      );
+   }
+}
+
 async fn api_name(path: &str) -> Option<String> {
-   let response = discord::get(path.to_owned()).await.ok()?;
+   let mut tries = 0;
+   let response = loop {
+      tries += 1;
+      match discord::get(path.to_owned()).await {
+         Ok(response) => break response,
+         Err(_) if tries < API_TRIES => sleep(API_RETRY_MS).await,
+         Err(err) => {
+            write(Level::Warn, &format!("GET {path}: {err:?}"));
+            return None;
+         },
+      }
+   };
    if response.status != 200 {
+      write(
+         Level::Warn,
+         &format!("GET {path}: status {}", response.status),
+      );
       return None;
    }
    Value::parse(&response.body)?
@@ -453,9 +489,24 @@ async fn api_name(path: &str) -> Option<String> {
       .filter(|name| !name.is_empty())
 }
 
+fn known_guild(id: &str) -> Option<String> {
+   STATE.with_borrow(|state| state.guild_names.get(id).cloned())
+}
+
 async fn guild_name(id: &str) -> String {
-   if let Some(name) = STATE.with_borrow(|state| state.guild_names.get(id).cloned()) {
+   if let Some(name) = known_guild(id) {
       return name;
+   }
+   let due = STATE.with_borrow(|state| {
+      state
+         .guilds_read
+         .is_none_or(|at| now().saturating_sub(at) >= GUILD_RELOAD_MS)
+   });
+   if due {
+      reload_guilds().await;
+      if let Some(name) = known_guild(id) {
+         return name;
+      }
    }
    match api_name(&format!("/guilds/{id}")).await {
       Some(name) => {
@@ -464,6 +515,25 @@ async fn guild_name(id: &str) -> String {
       },
       None => format!("server {id}"),
    }
+}
+
+/// The id and name a GUILD_CREATE carries, from its `properties` when Discord
+/// sends the guild in that shape.
+fn created_guild(payload: &Payload) -> Option<(String, String)> {
+   let json = payload.json();
+   let properties = json.get("properties");
+   let field = |key: &str| {
+      properties
+         .as_ref()
+         .and_then(|props| props.get(key))
+         .or_else(|| json.get(key))
+   };
+   let id = payload
+      .id()
+      .or_else(|| field("id")?.unsigned())?
+      .to_string();
+   let name = field("name")?.text().filter(|name| !name.is_empty())?;
+   Some((id, name))
 }
 
 async fn channel_name(id: &str) -> String {
@@ -691,7 +761,7 @@ struct KeywordNotify;
    tags: Hook,
    grants: [gateway, discord_read],
    description: "Notifies you when someone says one of your keywords or regexes in the servers you pick",
-   version: "1.0.0",
+   version: "1.0.1",
    author: "faukah, amaanq",
 )]
 impl Plugin for KeywordNotify {
@@ -706,12 +776,14 @@ impl Plugin for KeywordNotify {
          Event::MessageCreate.name(),
          all,
       )?];
-      if let Ok(ready) = subscribe(
-         Hook::ReadySupplemental.into(),
-         Event::ReadySupplemental.name(),
-         all,
-      ) {
-         subscriptions.push(ready);
+      for (tag, event) in [
+         (Hook::ReadySupplemental, Event::ReadySupplemental),
+         (Hook::GuildCreate, Event::GuildCreate),
+         (Hook::GuildDelete, Event::GuildDelete),
+      ] {
+         if let Ok(subscription) = subscribe(tag.into(), event.name(), all) {
+            subscriptions.push(subscription);
+         }
       }
       let seen = storage::get("seen")
          .and_then(|text| Vec::<String>::parse(&text))
@@ -721,12 +793,7 @@ impl Plugin for KeywordNotify {
          state.seen = seen.into();
       });
 
-      if let Err(err) = load_guilds().await {
-         write(
-            Level::Warn,
-            &format!("could not read the server list: {err}"),
-         );
-      }
+      reload_guilds().await;
       // `get` reads nothing until `define` has named the keys.
       define_settings();
       refresh_keywords();
@@ -756,13 +823,32 @@ impl Plugin for KeywordNotify {
             }
          },
          Hook::ReadySupplemental => {
-            if let Err(err) = load_guilds().await {
-               write(
-                  Level::Warn,
-                  &format!("could not read the server list: {err}"),
-               );
-            }
+            reload_guilds().await;
             define_settings();
+         },
+         Hook::GuildCreate => {
+            let Some((id, name)) = created_guild(payload) else {
+               return;
+            };
+            let changed = STATE.with_borrow_mut(|state| {
+               state.guild_names.insert(id, name.clone()).as_ref() != Some(&name)
+            });
+            if changed {
+               define_settings();
+            }
+         },
+         Hook::GuildDelete => {
+            let json = payload.json();
+            // An outage marks the server unavailable; it is still joined.
+            if json.get("unavailable").and_then(|value| value.boolean()) == Some(true) {
+               return;
+            }
+            let Some(id) = payload.id().map(|id| id.to_string()) else {
+               return;
+            };
+            if STATE.with_borrow_mut(|state| state.guild_names.remove(&id).is_some()) {
+               define_settings();
+            }
          },
          Hook::CatchUp => {},
       }
