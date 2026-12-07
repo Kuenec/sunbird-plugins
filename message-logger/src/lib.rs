@@ -1,3 +1,5 @@
+mod markup;
+
 use std::{
    cell::RefCell,
    collections::{
@@ -158,6 +160,7 @@ enum Hook {
    MessagesGet,
    DeleteConfirm,
    Restore,
+   Names,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -220,6 +223,52 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static NAMES: RefCell<Names> = RefCell::new(Names::default());
+}
+
+/// Names for the mentions in edit history, read from Phoenix's cache once each.
+#[derive(Default)]
+struct Names {
+   users:    HashMap<u64, String>,
+   /// Server nicknames by server and user.
+   nicks:    HashMap<(u64, u64), String>,
+   channels: HashMap<u64, String>,
+   roles:    HashMap<u64, String>,
+   /// Mentions already looked up, by server (0 outside one), found or not.
+   asked:    HashSet<(u64, markup::Mention)>,
+}
+
+/// Names kept before they are all dropped, so the maps stay bounded.
+const NAMES_LIMIT: usize = 4096;
+
+impl Names {
+   fn len(&self) -> usize {
+      self.users.len() + self.nicks.len() + self.channels.len() + self.roles.len()
+   }
+}
+
+/// [`Names`] as seen from one server, where nicknames win like in Discord.
+struct InGuild<'a> {
+   names: &'a Names,
+   guild: Option<u64>,
+}
+
+impl markup::Names for InGuild<'_> {
+   fn user(&self, id: u64) -> Option<&str> {
+      self
+         .guild
+         .and_then(|guild| self.names.nicks.get(&(guild, id)))
+         .or_else(|| self.names.users.get(&id))
+         .map(String::as_str)
+   }
+
+   fn channel(&self, id: u64) -> Option<&str> {
+      self.names.channels.get(&id).map(String::as_str)
+   }
+
+   fn role(&self, id: u64) -> Option<&str> {
+      self.names.roles.get(&id).map(String::as_str)
+   }
 }
 
 struct State {
@@ -319,12 +368,12 @@ async fn channel_guild(channel: u64) -> Option<Option<u64>> {
    Some((guild != 0).then_some(guild))
 }
 
-const UNUSED_FIELDS: [&str; 14] = [
-   "referenced_message",
+/// Mentions stay, since Phoenix names mentioned users from them when it draws a
+/// restored copy, and so does the replied-to message. `member` goes, since a
+/// saved one would put stale roles and nicknames back into Phoenix's member
+/// store.
+const UNUSED_FIELDS: [&str; 10] = [
    "member",
-   "mentions",
-   "mention_roles",
-   "mention_channels",
    "reactions",
    "interaction",
    "interaction_metadata",
@@ -344,8 +393,9 @@ const UNUSED_AUTHOR_FIELDS: [&str; 5] = [
    "display_name_styles",
 ];
 
-/// A copy of the message without what a restore never draws. `message.json()`
-/// is the live payload, so the fields come off a parsed copy.
+/// A copy of the message without what a restore never draws, here and in the
+/// message it replies to. `message.json()` is the live payload, so the fields
+/// come off a parsed copy.
 fn slim_json(message: &Message, previous: Option<&str>) -> Option<String> {
    use sunbird::plugin::json::Value;
 
@@ -360,14 +410,13 @@ fn slim_json(message: &Message, previous: Option<&str>) -> Option<String> {
       Value::parse(&json.to_text())?
    };
    copy.get("timestamp")?.text()?;
-   let author = copy.get("author")?;
-   author.get("id")?.unsigned()?;
-   for key in UNUSED_FIELDS {
-      copy.remove(key);
-   }
-   for key in UNUSED_AUTHOR_FIELDS {
-      author.remove(key);
-   }
+   copy.get("author")?.get("id")?.unsigned()?;
+   let unused = UNUSED_FIELDS
+      .iter()
+      .chain(&UNUSED_AUTHOR_FIELDS)
+      .map(|&key| key.to_owned())
+      .collect::<Vec<_>>();
+   copy.remove_deep(&unused, None);
    Some(copy.to_text())
 }
 
@@ -603,7 +652,8 @@ fn clock(at: u64) -> String {
    format!("{hour:02}:{minute:02}")
 }
 
-fn history_text(entry: &Entry) -> String {
+fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
+   let at = now();
    entry
       .changes
       .iter()
@@ -611,12 +661,13 @@ fn history_text(entry: &Entry) -> String {
          if change.removed {
             format!("Removed {} · {}", change.text, clock(change.at))
          } else {
+            let text = markup::plain(&change.text, names, at);
             format!(
                "{} · edited {}",
-               if change.text.is_empty() {
+               if text.trim().is_empty() {
                   "(empty)"
                } else {
-                  &change.text
+                  &text
                },
                clock(change.at)
             )
@@ -829,7 +880,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.8",
+   version: "0.4.9",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -1093,7 +1144,19 @@ impl Plugin for MessageLogger {
             if !options.keep_edits || entry.changes.is_empty() {
                return None;
             }
-            let text = history_text(&entry);
+            let guild = entry.guild;
+            let (text, missing) = NAMES.with_borrow_mut(|names| {
+               // Asked per server, so a user named elsewhere still gets this
+               // server's nickname.
+               let mut missing = false;
+               for mention in history_mentions(&entry) {
+                  missing |= names.asked.insert((guild.unwrap_or(0), mention));
+               }
+               (history_text(&entry, &InGuild { names, guild }), missing)
+            });
+            if missing {
+               defer(Hook::Names.into(), id);
+            }
             Some(Rendered {
                pieces: vec![Piece {
                   text,
@@ -1237,6 +1300,10 @@ impl Plugin for MessageLogger {
    }
 
    async fn deferred(tag: Hook, id: u64) {
+      if tag == Hook::Names {
+         resolve_names(id).await;
+         return;
+      }
       if !matches!(tag, Hook::Restore) {
          return;
       }
@@ -1294,6 +1361,215 @@ impl Plugin for MessageLogger {
          clear_saved();
       }
    }
+}
+
+fn history_mentions(entry: &Entry) -> HashSet<markup::Mention> {
+   entry
+      .changes
+      .iter()
+      .filter(|change| !change.removed)
+      .flat_map(|change| markup::mentions(&change.text))
+      .collect()
+}
+
+fn cell_text(cell: Option<&Cell>) -> Option<String> {
+   match cell? {
+      Cell::Text(text) => Some(text.clone()),
+      Cell::Blob(bytes) => String::from_utf8(bytes.clone()).ok(),
+      _ => None,
+   }
+   .filter(|text| !text.is_empty())
+}
+
+async fn rows(query: String, args: Vec<String>) -> Vec<Vec<Cell>> {
+   match sql(query, args).await {
+      Ok(rows) => rows.rows,
+      Err(err) => {
+         write(Level::Warn, &format!("reading names: {err:?}"));
+         Vec::new()
+      },
+   }
+}
+
+/// The users a saved copy of the message carries: its author and whom it
+/// mentions.
+fn names_in(snapshot: &sunbird::plugin::json::Value, found: &mut Names) {
+   let mut users = snapshot
+      .get("mentions")
+      .map(|mentions| mentions.items())
+      .unwrap_or_default();
+   users.extend(snapshot.get("author"));
+   for user in users {
+      let Some(id) = user.get("id").and_then(|id| id.unsigned()) else {
+         continue;
+      };
+      let name = |key: &str| {
+         user
+            .get(key)
+            .and_then(|value| value.text())
+            .filter(|text| !text.is_empty())
+      };
+      if let Some(name) = name("global_name").or_else(|| name("username")) {
+         found.users.insert(id, name);
+      }
+   }
+}
+
+/// Channels Phoenix keeps no row for, like threads, asked of Discord at most
+/// this many per message.
+const CHANNEL_REQUESTS: usize = 3;
+
+/// Looks up the names the edit history of message `id` mentions in Phoenix's
+/// cache, then draws it again.
+async fn resolve_names(id: u64) {
+   let Some((guild, channel, mentions, snapshot)) = STATE.with_borrow(|state| {
+      let entry = state.seen.get(&id)?;
+      Some((
+         entry.guild,
+         entry.channel,
+         history_mentions(entry),
+         entry.message.clone(),
+      ))
+   }) else {
+      return;
+   };
+   // Messages from a channel's history carry no server id.
+   let guild = match (guild, channel) {
+      (Some(guild), _) => Some(guild),
+      (None, Some(channel)) => {
+         let guild = channel_guild(channel).await.flatten();
+         STATE.with_borrow_mut(|state| {
+            if let Some(entry) = state.seen.get_mut(&id) {
+               entry.guild = entry.guild.or(guild);
+            }
+         });
+         guild
+      },
+      (None, None) => None,
+   };
+   let mut found = Names::default();
+   if let Some(snapshot) = snapshot
+      .as_deref()
+      .and_then(sunbird::plugin::json::Value::parse)
+   {
+      names_in(&snapshot, &mut found);
+   }
+   let users = mentions
+      .iter()
+      .filter_map(|mention| {
+         match mention {
+            markup::Mention::User(user) => Some(*user),
+            _ => None,
+         }
+      })
+      .collect::<Vec<_>>();
+   if !users.is_empty() {
+      let marks = vec!["?"; users.len()].join(",");
+      let query = format!(
+         "SELECT k, json_extract(CAST(v AS TEXT), '$.global_name'), json_extract(CAST(v AS TEXT), \
+          '$.username') FROM users WHERE k IN ({marks})"
+      );
+      for row in rows(
+         query,
+         users.iter().map(|user| format!("{user:020}")).collect(),
+      )
+      .await
+      {
+         if let Some(user) = cell_text(row.first()).and_then(|key| key.parse::<u64>().ok())
+            && let Some(name) = cell_text(row.get(1)).or_else(|| cell_text(row.get(2)))
+         {
+            found.users.insert(user, name);
+         }
+      }
+      if let Some(guild) = guild {
+         let query = format!(
+            "SELECT k, json_extract(CAST(v AS TEXT), '$.nick') FROM members WHERE k IN ({marks})"
+         );
+         let keys = users
+            .iter()
+            .map(|user| format!("{guild:020}:{user:020}"))
+            .collect();
+         for row in rows(query, keys).await {
+            if let Some(user) =
+               cell_text(row.first()).and_then(|key| key.split_once(':')?.1.parse::<u64>().ok())
+               && let Some(nick) = cell_text(row.get(1))
+            {
+               found.nicks.insert((guild, user), nick);
+            }
+         }
+      }
+   }
+   if let Some(guild) = guild
+      && mentions
+         .iter()
+         .any(|mention| matches!(mention, markup::Mention::Role(_)))
+   {
+      let query = "SELECT json_extract(CAST(v AS TEXT), '$.roles') FROM guilds WHERE k = ? LIMIT 1";
+      let roles = rows(query.to_owned(), vec![format!("{guild:020}")])
+         .await
+         .first()
+         .and_then(|row| cell_text(row.first()))
+         .and_then(|text| sunbird::plugin::json::Value::parse(&text));
+      // Phoenix keeps a server's roles as a list or by id.
+      let roles = roles.map_or_else(Vec::new, |roles| {
+         match roles.kind() {
+            sunbird::plugin::json::Kind::Object => {
+               roles.entries().into_iter().map(|(_, role)| role).collect()
+            },
+            _ => roles.items(),
+         }
+      });
+      for role in roles {
+         if let Some(role_id) = role.get("id").and_then(|id| id.unsigned())
+            && let Some(name) = role.get("name").and_then(|name| name.text())
+         {
+            found.roles.insert(role_id, name);
+         }
+      }
+   }
+   let mut requests = 0;
+   for mention in &mentions {
+      let markup::Mention::Channel(channel) = *mention else {
+         continue;
+      };
+      let query =
+         "SELECT json_extract(CAST(v AS TEXT), '$.name') FROM channels WHERE k LIKE ? LIMIT 1";
+      let cached = rows(query.to_owned(), vec![format!("%:{channel:020}")])
+         .await
+         .first()
+         .and_then(|row| cell_text(row.first()));
+      let name = match cached {
+         Some(name) => Some(name),
+         None if requests < CHANNEL_REQUESTS => {
+            requests += 1;
+            sunbird::plugin::discord::get(format!("/channels/{channel}"))
+               .await
+               .ok()
+               .filter(|response| response.status == 200)
+               .and_then(|response| sunbird::plugin::json::Value::parse(&response.body))
+               .and_then(|value| value.get("name")?.text())
+               .filter(|name| !name.is_empty())
+         },
+         None => None,
+      };
+      if let Some(name) = name {
+         found.channels.insert(channel, name);
+      }
+   }
+   NAMES.with_borrow_mut(|names| {
+      if names.len() + found.len() > NAMES_LIMIT {
+         *names = Names::default();
+      }
+      names.users.extend(found.users);
+      names.nicks.extend(found.nicks);
+      names.channels.extend(found.channels);
+      names.roles.extend(found.roles);
+   });
+   HISTORY.with_borrow(|decorator| {
+      if let Some(decorator) = decorator.as_ref() {
+         decorator.invalidate(Some(id));
+      }
+   });
 }
 
 fn define_settings() {
