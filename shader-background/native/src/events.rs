@@ -5,6 +5,7 @@
 use std::{
    sync::{
       Mutex,
+      MutexGuard,
       OnceLock,
       PoisonError,
       atomic::{
@@ -87,15 +88,16 @@ const RUN_GAP: Duration = Duration::from_secs(15);
 /// Messages from others seen while listening, wrapping, for shaders that
 /// place each one somewhere new.
 static MESSAGES: AtomicU16 = AtomicU16::new(0);
-/// The signed-in user and this client's gateway session, from `READY`.
-/// Sunbird read the user from Discord's database before `READY`; a library
-/// can't, so until the plugin sees one, your own messages and typing count
-/// as others' and mentions of you aren't told apart.
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+/// The accounts signed in here: each `READY`'s user with its gateway session,
+/// and the user Sunbird reads from Discord's database, which the plugin hands
+/// over when it loads, often long after `READY`. Until one is known, your own
+/// messages and typing count as others' and mentions of you aren't told
+/// apart.
+static ACCOUNTS: Mutex<Vec<Account>> = Mutex::new(Vec::new());
 
-struct Session {
-   me: Option<u64>,
-   id: Option<String>,
+struct Account {
+   id:      u64,
+   session: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -139,11 +141,12 @@ pub fn listen(on: bool) {
    LISTENING.store(on, Ordering::Release);
 }
 
-/// Notes gateway event `name`. `data` reads its JSON, only asked for the
-/// events this uses.
+/// Notes gateway event `name`, or `current-user` with the signed-in user's
+/// id. `data` reads its JSON, only asked for the events this uses.
 pub fn record<'a>(name: &str, data: &dyn Fn() -> Option<&'a str>) {
    let read: fn(&str) = match name {
       "READY" => ready,
+      "current-user" => current_user,
       "VOICE_STATE_UPDATE" => voice,
       "MESSAGE_CREATE" if LISTENING.load(Ordering::Acquire) => message,
       "TYPING_START" if LISTENING.load(Ordering::Acquire) => typing,
@@ -202,29 +205,42 @@ fn ready(data: &str) {
    let Ok(ready) = serde_json::from_str::<Ready>(data) else {
       return;
    };
-   *SESSION.lock().unwrap_or_else(PoisonError::into_inner) = Some(Session {
-      me: ready.user.as_ref().and_then(|user| snowflake(&user.id)),
-      id: ready.session_id,
-   });
+   if let Some(id) = ready.user.as_ref().and_then(|user| snowflake(&user.id)) {
+      let mut accounts = accounts();
+      accounts.retain(|account| account.id != id);
+      accounts.push(Account {
+         id,
+         session: ready.session_id,
+      });
+   }
    // A new connection starts outside any voice channel.
    IN_VOICE.store(false, Ordering::Release);
 }
 
-fn me() -> Option<u64> {
-   SESSION
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .and_then(|session| session.me)
+fn current_user(data: &str) {
+   let Ok(id) = data.trim().parse() else {
+      return;
+   };
+   let mut accounts = accounts();
+   if !accounts.iter().any(|account| account.id == id) {
+      accounts.push(Account { id, session: None });
+   }
+}
+
+fn accounts() -> MutexGuard<'static, Vec<Account>> {
+   ACCOUNTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `id` is one of the accounts signed in here.
+fn mine(id: Option<u64>) -> bool {
+   id.is_some_and(|id| accounts().iter().any(|account| account.id == id))
 }
 
 fn message(data: &str) {
    let Ok(message) = serde_json::from_str::<Message>(data) else {
       return;
    };
-   let me = me();
-   let author = message.author.as_ref().and_then(|user| snowflake(&user.id));
-   if author.is_some() && author == me {
+   if mine(message.author.as_ref().and_then(|user| snowflake(&user.id))) {
       stamp(Stamp::Sent);
       return;
    }
@@ -233,12 +249,10 @@ fn message(data: &str) {
    if message.guild_id.is_none() {
       stamp(Stamp::Dm);
    }
-   let named = me.is_some_and(|me| {
-      message
-         .mentions
-         .iter()
-         .any(|user| snowflake(&user.id) == Some(me))
-   });
+   let named = message
+      .mentions
+      .iter()
+      .any(|user| mine(snowflake(&user.id)));
    if named || message.mention_everyone {
       stamp(Stamp::Mention);
    }
@@ -248,8 +262,7 @@ fn typing(data: &str) {
    let Ok(typing) = serde_json::from_str::<Typing>(data) else {
       return;
    };
-   let me = me();
-   if me.is_some() && snowflake(&typing.user_id) == me {
+   if mine(snowflake(&typing.user_id)) {
       typed();
    } else {
       stamp(Stamp::Typing);
@@ -268,17 +281,16 @@ fn voice(data: &str) {
    let Ok(state) = serde_json::from_str::<VoiceState>(data) else {
       return;
    };
-   let Some(me) = me() else {
+   let Some(user) = snowflake(&state.user) else {
       return;
    };
-   if snowflake(&state.user) != Some(me) {
-      return;
-   }
-   let session = SESSION
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .as_ref()
-      .and_then(|session| session.id.clone());
+   let session = {
+      let accounts = accounts();
+      let Some(account) = accounts.iter().find(|account| account.id == user) else {
+         return;
+      };
+      account.session.clone()
+   };
    // The same account in a call on another device isn't this window's call.
    if let (Some(ours), Some(theirs)) = (session, &state.session)
       && ours != *theirs
@@ -365,6 +377,29 @@ mod tests {
          r#"{"user_id":"42","channel_id":null,"session_id":"abc"}"#,
       );
       assert_eq!(signals().in_voice, 0.0);
+
+      // A second account's READY, then the user Sunbird read from Discord's
+      // database: mentions of either are yours, and 42 still is.
+      feed(
+         "READY",
+         r#"{"session_id":"def","user":{"id":"44","username":"alt"}}"#,
+      );
+      feed("current-user", "43");
+      for (mentioned, why) in [
+         ("43", "the current user"),
+         ("44", "another account"),
+         ("42", "the first account"),
+      ] {
+         std::thread::sleep(Duration::from_millis(20));
+         let before = signals().mention;
+         feed(
+            "MESSAGE_CREATE",
+            &format!(
+               r#"{{"author":{{"id":"7"}},"guild_id":"1","mentions":[{{"id":"{mentioned}"}}]}}"#
+            ),
+         );
+         assert!(signals().mention < before, "{why}");
+      }
 
       feed("MESSAGE_CREATE", "not json");
       record("PRESENCE_UPDATE", &|| {

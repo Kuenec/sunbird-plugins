@@ -15,6 +15,7 @@ use sunbird::plugin::{
       subscribe,
    },
    host::{
+      current_user,
       defer,
       running_on,
       sleep,
@@ -157,6 +158,10 @@ impl Plugin for ShaderBackground {
       }
       .ok_or("no native library for this platform in this build")?;
       let library = native::load(url.to_owned(), sha256.to_owned()).await?;
+      // Loaded after READY, the library would never learn who you are.
+      if let Some(me) = current_user() {
+         forward(library, "current-user", &me.to_string());
+      }
       let all = Filter {
          channel: None,
          guild:   None,
@@ -222,13 +227,15 @@ impl Plugin for ShaderBackground {
       else {
          return;
       };
-      // The event's name, a newline, then its JSON.
-      let mut arg = event.name().as_bytes().to_vec();
-      arg.push(b'\n');
-      arg.extend_from_slice(payload.json().to_text().as_bytes());
-      if let Err(err) = native::call(library, "sunbird_shader_event", &arg) {
-         write(Level::Warn, &format!("forwarding an event: {err}"));
-      }
+      forward(library, event.name(), &payload.json().to_text());
+   }
+}
+
+/// Hands the library an event: its name, a newline, then its data.
+fn forward(library: u32, name: &str, data: &str) {
+   let arg = format!("{name}\n{data}");
+   if let Err(err) = native::call(library, "sunbird_shader_event", arg.as_bytes()) {
+      write(Level::Warn, &format!("forwarding {name}: {err}"));
    }
 }
 

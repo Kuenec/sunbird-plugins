@@ -470,7 +470,8 @@ pub extern "C" fn sunbird_native_unload() {
 }
 
 /// Hands a gateway event to the shader's inputs: `arg` is the event's name, a
-/// newline, then its JSON. Nothing is answered.
+/// newline, then its JSON, or `current-user`, a newline and the signed-in
+/// user's id. Nothing is answered.
 ///
 /// # Safety
 ///
