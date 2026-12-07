@@ -35,6 +35,7 @@ use crate::{
       self,
       Theme,
    },
+   params,
 };
 
 const POLL: Duration = Duration::from_millis(500);
@@ -132,11 +133,23 @@ fn look(home: &Path, seen: &mut Option<Seen>) {
             .ok()
       })
       .unwrap_or_default();
-   let theme = if config.quick_css.trim().is_empty() {
+   let mut theme = if config.quick_css.trim().is_empty() {
       theme
    } else {
       theme.merge(css::parse_css(&config.quick_css))
    };
+   if let Some(shader) = theme.shader.as_mut() {
+      shader.params = params::types(&theme.params);
+   }
+   // Settings are kept per theme file, so a shader set by quick CSS alone
+   // gets a name of its own.
+   params::set_theme(
+      theme
+         .shader
+         .is_some()
+         .then(|| config.active.as_deref().unwrap_or("quick-css")),
+      &theme.params,
+   );
    background::set(
       theme.shader.as_ref(),
       theme.resolution.unwrap_or(100),

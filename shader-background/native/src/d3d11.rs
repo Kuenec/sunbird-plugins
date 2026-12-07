@@ -1596,8 +1596,9 @@ mod tests {
       const CPU_READ: u32 = 0x2_0000;
       const MAP_READ: u32 = 1;
       let source = crate::css::ShaderSource {
-         code: wgsl.to_owned(),
-         line: 1,
+         code:   wgsl.to_owned(),
+         line:   1,
+         params: Vec::new(),
       };
       let hlsl = shader::translate(&source, resolution).expect("valid WGSL");
       let mut bytecode = shader::compile(&hlsl).expect("D3DCompile");

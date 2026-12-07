@@ -248,6 +248,7 @@ pub fn uniforms(renderer: usize, width: u32, height: u32, time: f32) -> Uniforms
       discord: crate::events::signals(),
       date: crate::clock::date(),
       audio: crate::audio::levels(),
+      param: crate::params::block(),
       ..Uniforms::default()
    };
    let Some(hwnd) = window else {

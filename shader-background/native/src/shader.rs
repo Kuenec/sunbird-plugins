@@ -39,6 +39,7 @@ use naga::{
 use crate::{
    css::ShaderSource,
    events::Signals,
+   params::Ty,
    picture::Picture,
 };
 
@@ -253,6 +254,8 @@ pub struct Uniforms {
    /// How loud Discord's sound is, from 0 to 1: all of it, then its lows,
    /// mids and highs.
    pub audio:      [f32; 4],
+   /// What the theme's `@param` tags hold, as `sunbird.param` reads them.
+   pub param:      crate::params::Block,
 }
 
 impl Uniforms {
@@ -640,7 +643,7 @@ fn check(source: &ShaderSource, resolution: u8) -> Result<(Checked, ModuleInfo),
       .any(|token| matches!(token, Token::Word(word) if BUFFER_NAMES.contains(word)));
    let resolution = resolution.clamp(1, 100);
    let stretch = resolution < 100;
-   let mut full = format!("{}\n{PRELUDE}", source.code);
+   let mut full = format!("{}\n{}", source.code, prelude(&source.params));
    if buffer || stretch {
       full.push_str(BUFFER_PRELUDE);
    }
@@ -725,6 +728,19 @@ fn check(source: &ShaderSource, resolution: u8) -> Result<(Checked, ModuleInfo),
       },
    };
    Ok((checked, info))
+}
+
+/// [`PRELUDE`], with `sunbird.param` when the theme gives `@param` tags.
+fn prelude(params: &[(String, Ty)]) -> String {
+   if params.is_empty() {
+      return PRELUDE.to_owned();
+   }
+   let declared = PRELUDE.replacen(
+      "   audio: vec4f,\n}",
+      "   audio: vec4f,\n   param: SunbirdParams,\n}",
+      1,
+   );
+   format!("{declared}{}", crate::params::wgsl(params))
 }
 
 /// HLSL for one background shader, with the entry point names naga gave.
@@ -1246,8 +1262,9 @@ mod tests {
 
    fn source(code: &str) -> ShaderSource {
       ShaderSource {
-         code: code.to_owned(),
-         line: 10,
+         code:   code.to_owned(),
+         line:   10,
+         params: Vec::new(),
       }
    }
 
@@ -1334,7 +1351,7 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
          "{}",
          metal.source
       );
-      assert_eq!(size_of::<Uniforms>(), 112);
+      assert_eq!(size_of::<Uniforms>(), 368);
    }
 
    #[cfg(windows)]
@@ -1593,12 +1610,50 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       // `date` and `audio`.
       let used = std::mem::offset_of!(Uniforms, padding);
       assert_eq!(members.len(), used / size_of::<f32>() - 2 + 2);
-      assert_eq!((span as usize).next_multiple_of(16), size_of::<Uniforms>());
+      assert_eq!(
+         (span as usize).next_multiple_of(16),
+         std::mem::offset_of!(Uniforms, param)
+      );
       assert_eq!(
          size_of::<Uniforms>() % 16,
          0,
          "constant buffers come in 16 bytes"
       );
+   }
+
+   #[test]
+   fn a_shader_reads_its_params_where_the_uniforms_put_them() {
+      let given: Vec<_> = ["speed number 1", "glow color #ffffff", "mood select a|b"]
+         .iter()
+         .map(|tag| crate::params::parse(tag).expect("param"))
+         .collect();
+      let types = crate::params::types(&given);
+      let module = naga::front::wgsl::parse_str(&prelude(&types)).expect("prelude parses");
+      let param = module.types.iter().find_map(|(_, ty)| {
+         match &ty.inner {
+            TypeInner::Struct { members, .. } if ty.name.as_deref() == Some("Sunbird") => {
+               members
+                  .iter()
+                  .find(|member| member.name.as_deref() == Some("param"))
+                  .map(|member| member.offset as usize)
+            },
+            _ => None,
+         }
+      });
+      assert_eq!(param, Some(std::mem::offset_of!(Uniforms, param)));
+      let mut shader = source(
+         "@fragment\nfn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {\n   let wild \
+          = f32(sunbird.param.mood);\n   return vec4f(sunbird.param.glow * sunbird.param.speed, \
+          wild);\n}\n",
+      );
+      shader.params = types;
+      check(&shader, 100).expect("reads its params");
+      spirv(&shader, 100).expect("SPIR-V");
+      msl(&shader, 100).expect("Metal");
+      #[cfg(windows)]
+      compile(&translate(&shader, 100).expect("HLSL")).expect("D3DCompile");
+      shader.params = Vec::new();
+      assert!(check(&shader, 100).is_err(), "no @param, no sunbird.param");
    }
 
    #[test]

@@ -1,7 +1,8 @@
 //! What this library reads of a theme: its `@shader background { ... }`, the
-//! `@resolution`, `@image`, `@backdrop` and `@mode` header tags, and enough
-//! of its custom properties for the opaque base color. `@shader` extraction
-//! and the tag parsing are Sunbird's `phoenix-themes` (PR 395) as written.
+//! `@resolution`, `@image`, `@backdrop`, `@mode` and `@param` header tags, and
+//! enough of its custom properties for the opaque base color. `@shader`
+//! extraction and the tag parsing are Sunbird's `phoenix-themes` (PR 395) as
+//! written.
 //!
 //! Custom properties are read from top-level rules only: `:root`, `html` and
 //! `body` count for both modes, `.theme-dark`, `.theme-darker` and
@@ -13,13 +14,21 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
+use crate::params::{
+   self,
+   Param,
+   Ty,
+};
+
 /// WGSL source a theme draws with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ShaderSource {
    pub code: String,
    /// 1-based line of the theme file that `code`'s first line sits on (1 for
    /// `.theme.json`), so errors point at the theme's own lines.
-   pub line: u32,
+   pub line:   u32,
+   /// The theme's `@param` tags the code reads as `sunbird.param`.
+   pub params: Vec<(String, Ty)>,
 }
 
 /// What shows through where a background shader returns an alpha below 1:
@@ -48,6 +57,7 @@ pub struct Theme {
    pub image:      Option<String>,
    pub backdrop:   Option<Backdrop>,
    pub mode:       Option<Mode>,
+   pub params:     Vec<Param>,
    pub root:       BTreeMap<String, String>,
    pub dark:       BTreeMap<String, String>,
    pub light:      BTreeMap<String, String>,
@@ -70,6 +80,9 @@ impl Theme {
       }
       self.backdrop = overlay.backdrop.or(self.backdrop);
       self.mode = overlay.mode.or(self.mode);
+      if !overlay.params.is_empty() {
+         self.params = overlay.params;
+      }
       self.root.extend(overlay.root);
       self.dark.extend(overlay.dark);
       self.light.extend(overlay.light);
@@ -189,6 +202,10 @@ struct Manifest {
    resolution:   Option<f32>,
    #[serde(default)]
    image:        Option<String>,
+   /// Read one by one, so a param the library can't read is the only thing
+   /// left out.
+   #[serde(default)]
+   params:       Vec<serde_json::Value>,
    #[serde(default)]
    tokens:       BTreeMap<String, String>,
    #[serde(default)]
@@ -224,16 +241,29 @@ pub fn parse_json(json: &str) -> Result<Theme, String> {
          .collect()
    };
    Ok(Theme {
-      shader:     manifest
-         .shaders
-         .background
-         .map(|code| ShaderSource { code, line: 1 }),
+      shader:     manifest.shaders.background.map(|code| {
+         ShaderSource {
+            code,
+            line: 1,
+            params: Vec::new(),
+         }
+      }),
       resolution: manifest
          .resolution
          .and_then(|percent| resolution_percent(f64::from(percent))),
       image:      manifest.image.as_deref().and_then(parse_image),
       backdrop:   manifest.backdrop,
       mode:       manifest.mode,
+      params:     manifest
+         .params
+         .into_iter()
+         .fold(Vec::new(), |mut all, param| {
+            match serde_json::from_value::<Param>(param) {
+               Ok(param) => params::push(&mut all, param),
+               Err(err) => warn!("theme shader: can't read a param: {err}"),
+            }
+            all
+         }),
       root:       normalize(manifest.tokens),
       dark:       normalize(manifest.dark_tokens),
       light:      normalize(manifest.light_tokens),
@@ -353,7 +383,7 @@ fn read_declarations(body: &str, out: &mut BTreeMap<String, String>) {
 }
 
 /// Strips `/* ... */` comments while reading the `@mode`, `@backdrop`,
-/// `@resolution` and `@image` tags.
+/// `@resolution`, `@image` and `@param` tags.
 fn strip_comments_and_meta(css: &str) -> (String, Theme) {
    let mut clean = String::with_capacity(css.len());
    let mut meta = Theme::default();
@@ -395,6 +425,12 @@ fn strip_comments_and_meta(css: &str) -> (String, Theme) {
                meta.resolution = parse_resolution(value);
             },
             "image" if meta.image.is_none() => meta.image = parse_image(value),
+            "param" => {
+               match params::parse(value) {
+                  Some(param) => params::push(&mut meta.params, param),
+                  None => warn!("theme shader: can't read @param {value}"),
+               }
+            },
             _ => {},
          }
       }
@@ -500,8 +536,9 @@ pub fn extract(css: &str) -> (String, Option<ShaderSource>) {
             line += css[counted..open].matches('\n').count();
             counted = open;
             let source = ShaderSource {
-               code: css[open + 1..close].to_owned(),
-               line: u32::try_from(line).unwrap_or(u32::MAX),
+               code:   css[open + 1..close].to_owned(),
+               line:   u32::try_from(line).unwrap_or(u32::MAX),
+               params: Vec::new(),
             };
             if name.eq_ignore_ascii_case("background") {
                background = Some(source);
@@ -700,6 +737,24 @@ mod tests {
       assert_eq!(theme.image.as_deref(), Some("forest.jpg"));
       assert_eq!(theme.mode, Some(Mode::Light));
       let css = |text: &str| parse_css(text).resolution;
+      let names = |text: &str| {
+         parse_css(text)
+            .params
+            .into_iter()
+            .map(|param| param.name)
+            .collect::<Vec<_>>()
+      };
+      assert_eq!(
+         names(
+            "/**
+ * @param speed number 1 Speed
+ * @param glow color #fff
+ * @param                 speed switch on
+ * @param bad number
+ */"
+         ),
+         ["speed", "glow"]
+      );
       assert_eq!(css("/* @resolution 5% */"), Some(25));
       assert_eq!(css("/* @resolution 300% */"), Some(100));
       assert_eq!(css("/* @resolution low */"), None);
@@ -736,16 +791,26 @@ mod tests {
    fn json_themes_carry_a_shader() {
       let theme = parse_json(
          r##"{ "name": "J", "resolution": 50.6, "backdrop": "blur", "dark_tokens": {
-            "background-base-lowest": "#336600" }, "shaders": { "background": "x" } }"##,
+            "background-base-lowest": "#336600" }, "shaders": { "background": "x" },
+            "params": [{ "name": "glow", "kind": "color", "default": "#336600" },
+            { "name": "fog", "kind": "slider" }] }"##,
       )
       .expect("json theme");
       assert_eq!(
          theme.shader,
          Some(ShaderSource {
-            code: "x".to_owned(),
-            line: 1,
+            code:   "x".to_owned(),
+            line:   1,
+            params: Vec::new(),
          })
       );
+      assert_eq!(theme.params, vec![Param {
+         name:  "glow".to_owned(),
+         label: "glow".to_owned(),
+         kind:  params::Kind::Color {
+            default: [0x33, 0x66, 0],
+         },
+      }]);
       assert_eq!(theme.resolution, Some(51));
       assert_eq!(theme.backdrop, Some(Backdrop::Blur));
       assert_eq!(theme.fallback(), [0.2, 0.4, 0.0, 1.0]);

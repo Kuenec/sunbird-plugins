@@ -2500,6 +2500,7 @@ fn window_uniforms(area: Rect, surface: u64, job: &Job) -> Uniforms {
       discord: events::signals(),
       date: crate::clock::date(),
       audio: crate::audio::levels(),
+      param: crate::params::block(),
       ..Uniforms::default()
    }
 }

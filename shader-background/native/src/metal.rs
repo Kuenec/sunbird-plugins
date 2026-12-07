@@ -1000,6 +1000,7 @@ impl Renderer {
          mouse_down: f32::from(u8::from(window.down)),
          discord: events::signals(),
          date: clock::date(),
+         param: crate::params::block(),
          ..Uniforms::default()
       };
       let buffer = if let Some(state) = state {
