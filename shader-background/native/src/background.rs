@@ -36,6 +36,7 @@ use crate::{
 use crate::{
    css::{
       Backdrop,
+      Placed,
       ShaderSource,
    },
    events,
@@ -74,6 +75,8 @@ struct Shared {
    resolution: u8,
    /// What the theme's `@image` names.
    image:      Option<String>,
+   /// What its named `@image` tags name.
+   images:     Vec<(String, String)>,
    program:    Program,
    fallback:   [f32; 4],
    started:    Instant,
@@ -228,7 +231,7 @@ pub fn stop() {
    #[cfg(any(windows, target_os = "linux"))]
    crate::observe_draw(None);
    crate::theme::stop();
-   set(None, 100, None, [0.0, 0.0, 0.0, 1.0], Backdrop::Clear);
+   set(None, 100, None, &[], [0.0, 0.0, 0.0, 1.0], Backdrop::Clear);
    #[cfg(any(windows, target_os = "linux"))]
    crate::keep_frames(false);
    gave_up_clear(None);
@@ -341,12 +344,14 @@ fn turn_off_because(only: Option<u64>, reason: &str) {
 
 /// Shows `source` behind Discord, or nothing for `None`, drawn at
 /// `resolution` percent of the window's size and reading the picture
-/// `image` names. `fallback` is the opaque clear used while it compiles
-/// or when it fails, and `backdrop` what shows where it is transparent.
+/// `image` names and the named `images`. `fallback` is the opaque clear
+/// used while it compiles or when it fails, and `backdrop` what shows where
+/// it is transparent.
 pub fn set(
    source: Option<&ShaderSource>,
    resolution: u8,
    image: Option<&str>,
+   images: &[(String, String)],
    fallback: [f32; 4],
    backdrop: Backdrop,
 ) {
@@ -356,6 +361,7 @@ pub fn set(
       && current.source.as_ref() == source
       && current.resolution == resolution
       && current.image.as_deref() == image
+      && current.images == images
    {
       current.fallback = fallback;
       // Applied again, a drawing shader retries inputs that failed to
@@ -371,6 +377,7 @@ pub fn set(
       source: source.cloned(),
       resolution,
       image: image.map(str::to_owned),
+      images: images.to_vec(),
       program: Program::Pending,
       fallback,
       started: Instant::now(),
@@ -408,6 +415,7 @@ pub fn set(
       source,
       resolution,
       image: image.map(str::to_owned),
+      images: images.to_vec(),
    });
    if queue.running {
       return;
@@ -439,6 +447,7 @@ struct Request {
    source:     ShaderSource,
    resolution: u8,
    image:      Option<String>,
+   images:     Vec<(String, String)>,
 }
 
 /// What waits for the compiler thread. Only the newest shader waits, so
@@ -477,16 +486,31 @@ fn compile_queued() {
          &request.source,
          request.resolution,
          request.image.as_deref(),
+         &request.images,
       );
    }
 }
 
-fn build(generation: u64, source: &ShaderSource, resolution: u8, image: Option<&str>) {
+fn build(
+   generation: u64,
+   source: &ShaderSource,
+   resolution: u8,
+   image: Option<&str>,
+   images: &[(String, String)],
+) {
    let built = std::panic::catch_unwind(|| {
-      let mut bytecode = shader::build(source, resolution)?;
-      if shader::reads_image(source) {
-         bytecode.image = Some(load_picture(image));
+      if !shader::reads_image(source) {
+         return shader::build(source, resolution);
       }
+      // Where the pictures sit is written into the shader, so they're read
+      // first.
+      let (picture, placed) = load_pictures(image, images);
+      let source = ShaderSource {
+         images: placed,
+         ..source.clone()
+      };
+      let mut bytecode = shader::build(&source, resolution)?;
+      bytecode.image = Some(picture);
       Ok::<_, String>(bytecode)
    });
    let program = match built {
@@ -503,14 +527,45 @@ fn build(generation: u64, source: &ShaderSource, resolution: u8, image: Option<&
    store(generation, program, true);
 }
 
-/// The picture a shader reading `sunbird_image` gets: what the theme's
-/// `@image` names, or one black pixel when it names none or that can't be
-/// read.
-fn load_picture(image: Option<&str>) -> Picture {
-   let Some(image) = image else {
-      warn!("theme shader: the shader reads sunbird_image but the theme has no @image");
-      return Picture::missing();
-   };
+/// The picture a shader reading `sunbird_image` gets and where each of the
+/// theme's pictures sits in it: what its `@image` names alone, or packed
+/// with what its named `@image` tags name. One that can't be read is one
+/// black pixel.
+fn load_pictures(image: Option<&str>, images: &[(String, String)]) -> (Picture, Vec<Placed>) {
+   if images.is_empty() {
+      let Some(image) = image else {
+         warn!("theme shader: the shader reads sunbird_image but the theme has no @image");
+         return (Picture::missing(), Vec::new());
+      };
+      return (load_picture("", image), Vec::new());
+   }
+   let names = std::iter::once("").chain(images.iter().map(|(name, _)| name.as_str()));
+   let pictures =
+      std::iter::once(image.map_or_else(Picture::missing, |image| load_picture("", image)))
+         .chain(images.iter().map(|(name, image)| load_picture(name, image)))
+         .collect();
+   let (picture, rects) = picture::pack(pictures);
+   info!(
+      "theme shader: packed {} pictures into {}x{}",
+      images.len() + 1,
+      picture.width,
+      picture.height
+   );
+   let placed = names
+      .zip(rects)
+      .map(|(name, rect)| {
+         Placed {
+            name: name.to_owned(),
+            rect,
+         }
+      })
+      .collect();
+   (picture, placed)
+}
+
+/// The picture `image` names, for the `@image` tag `name` names (empty for
+/// the unnamed one), or one black pixel when it can't be read.
+fn load_picture(name: &str, image: &str) -> Picture {
    let dir = THEMES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -530,7 +585,12 @@ fn load_picture(image: Option<&str>) -> Picture {
          } else {
             image
          };
-         warn!("theme shader: @image {named}: {err}, reading black instead");
+         let tag = if name.is_empty() {
+            "@image".to_owned()
+         } else {
+            format!("@image {name}")
+         };
+         warn!("theme shader: {tag} {named}: {err}, reading black instead");
          Picture::missing()
       },
    }

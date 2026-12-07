@@ -154,6 +154,7 @@ fn look(home: &Path, seen: &mut Option<Seen>) {
       theme.shader.as_ref(),
       theme.resolution.unwrap_or(100),
       theme.image.as_deref(),
+      &theme.images,
       theme.fallback(),
       theme.backdrop.unwrap_or_default(),
    );

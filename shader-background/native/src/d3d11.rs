@@ -1514,7 +1514,10 @@ mod tests {
    use std::sync::Arc;
 
    use super::*;
-   use crate::shader;
+   use crate::{
+      css::Placed,
+      shader,
+   };
 
    #[link(name = "d3d11")]
    unsafe extern "system" {
@@ -1574,15 +1577,23 @@ mod tests {
       x: u32,
       y: u32,
    ) -> [u8; 4] {
-      render_in(wgsl, resolution, image, 1, frames, x, y)
+      render_in(
+         wgsl,
+         resolution,
+         image.map(|picture| (picture, Vec::new())),
+         1,
+         frames,
+         x,
+         y,
+      )
    }
 
    /// [`render_with`], each frame drawn by `windows` renderers in turn into
-   /// the same target.
+   /// the same target, the picture packed from those `Placed` in it.
    fn render_in(
       wgsl: &str,
       resolution: u8,
-      image: Option<Picture>,
+      image: Option<(Picture, Vec<Placed>)>,
       windows: usize,
       frames: u32,
       x: u32,
@@ -1599,10 +1610,13 @@ mod tests {
          code:   wgsl.to_owned(),
          line:   1,
          params: Vec::new(),
+         images: image
+            .as_ref()
+            .map_or_else(Vec::new, |(_, placed)| placed.clone()),
       };
       let hlsl = shader::translate(&source, resolution).expect("valid WGSL");
       let mut bytecode = shader::compile(&hlsl).expect("D3DCompile");
-      bytecode.image = image;
+      bytecode.image = image.map(|(picture, _)| picture);
       let job = Job {
          generation: 1,
          program:    Program::Ready(Arc::new(bytecode)),
@@ -1822,5 +1836,39 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       // BGRA.
       assert_eq!(left, [0, 0, 255, 255]);
       assert_eq!(right, [255, 0, 0, 255]);
+   }
+
+   #[test]
+   fn named_pictures_read_only_their_own_pixels() {
+      // A green picture packed beside the red and blue one: reading past
+      // either one's edge stays inside it.
+      let green = Picture {
+         width:  1,
+         height: 1,
+         rgba:   vec![0, 255, 0, 255],
+      };
+      let (picture, rects) = crate::picture::pack(vec![red_blue(), green]);
+      let placed = ["", "grass"]
+         .into_iter()
+         .zip(rects)
+         .map(|(name, rect)| {
+            Placed {
+               name: name.to_owned(),
+               rect,
+            }
+         })
+         .collect();
+      let shader = "
+@fragment
+fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+   let right = sunbird_image(vec2f(1.5, 0.5));
+   let grass = sunbird_image_grass(vec2f(-1.0, 0.5));
+   return vec4f(right.r, grass.g, right.b, sunbird_image_grass_size().x);
+}
+";
+      let pixel = render_in(shader, 100, Some((picture, placed)), 1, 1, 10, 10);
+      // BGRA: blue from the right edge of the first, green from the second,
+      // no red from either.
+      assert_eq!(pixel, [255, 255, 0, 255]);
    }
 }

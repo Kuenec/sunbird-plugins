@@ -29,7 +29,23 @@ pub struct ShaderSource {
    pub line:   u32,
    /// The theme's `@param` tags the code reads as `sunbird.param`.
    pub params: Vec<(String, Ty)>,
+   /// Where each picture the code reads sits in the one the GPU gets, once
+   /// they're loaded. Empty while the theme names a single picture, which is
+   /// then the whole texture.
+   pub images: Vec<Placed>,
 }
+
+/// Where one of a theme's pictures sits in the picture the GPU gets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+   /// What its `@image` tag names it, empty for the unnamed one.
+   pub name: String,
+   /// Left, top, width and height, in pixels.
+   pub rect: [u32; 4],
+}
+
+/// The most named pictures a theme reads.
+pub const MAX_IMAGES: usize = 8;
 
 /// What shows through where a background shader returns an alpha below 1:
 /// the desktop as it is, or blurred.
@@ -55,6 +71,9 @@ pub struct Theme {
    pub shader:     Option<ShaderSource>,
    pub resolution: Option<u8>,
    pub image:      Option<String>,
+   /// The pictures `@image <name> <file>` adds, read as
+   /// `sunbird_image_<name>`, in the order the theme names them.
+   pub images:     Vec<(String, String)>,
    pub backdrop:   Option<Backdrop>,
    pub mode:       Option<Mode>,
    pub params:     Vec<Param>,
@@ -77,6 +96,9 @@ impl Theme {
       self.resolution = overlay.resolution.or(self.resolution);
       if overlay.image.is_some() {
          self.image = overlay.image;
+      }
+      if !overlay.images.is_empty() {
+         self.images = overlay.images;
       }
       self.backdrop = overlay.backdrop.or(self.backdrop);
       self.mode = overlay.mode.or(self.mode);
@@ -202,6 +224,9 @@ struct Manifest {
    resolution:   Option<f32>,
    #[serde(default)]
    image:        Option<String>,
+   /// Named pictures, name to file or `data:` URL.
+   #[serde(default)]
+   images:       BTreeMap<String, String>,
    /// Read one by one, so a param the library can't read is the only thing
    /// left out.
    #[serde(default)]
@@ -246,12 +271,20 @@ pub fn parse_json(json: &str) -> Result<Theme, String> {
             code,
             line: 1,
             params: Vec::new(),
+            images: Vec::new(),
          }
       }),
       resolution: manifest
          .resolution
          .and_then(|percent| resolution_percent(f64::from(percent))),
       image:      manifest.image.as_deref().and_then(parse_image),
+      images:     manifest
+         .images
+         .into_iter()
+         .fold(Vec::new(), |mut all, (name, image)| {
+            push_image(&mut all, &name, &image);
+            all
+         }),
       backdrop:   manifest.backdrop,
       mode:       manifest.mode,
       params:     manifest
@@ -424,7 +457,13 @@ fn strip_comments_and_meta(css: &str) -> (String, Theme) {
             "resolution" if meta.resolution.is_none() => {
                meta.resolution = parse_resolution(value);
             },
-            "image" if meta.image.is_none() => meta.image = parse_image(value),
+            "image" => {
+               match named_image(value) {
+                  Some((name, image)) => push_image(&mut meta.images, name, image),
+                  None if meta.image.is_none() => meta.image = parse_image(value),
+                  None => {},
+               }
+            },
             "param" => {
                match params::parse(value) {
                   Some(param) => params::push(&mut meta.params, param),
@@ -455,6 +494,44 @@ fn parse_resolution(value: &str) -> Option<u8> {
 )]
 fn resolution_percent(percent: f64) -> Option<u8> {
    (percent >= 1.0).then(|| percent.round().clamp(25.0, 100.0) as u8)
+}
+
+/// Splits `@image <name> <file>` into its name and file, or `None` for the
+/// unnamed `@image <file>`.
+fn named_image(value: &str) -> Option<(&str, &str)> {
+   let (name, image) = value.split_once(|c: char| c.is_ascii_whitespace())?;
+   identifier(name).then_some((name, image))
+}
+
+fn identifier(name: &str) -> bool {
+   name
+      .chars()
+      .next()
+      .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+      && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Adds the picture `image` names as `name`, unless the name can't be read
+/// as `sunbird_image_<name>`, is taken, or there are enough.
+fn push_image(images: &mut Vec<(String, String)>, name: &str, image: &str) {
+   // The prelude's own functions are `sunbird_image_size`, `_texel` and
+   // `_texture`, and each name gets a `sunbird_image_<name>_size`.
+   let readable = identifier(name)
+      && name.len() <= 32
+      && !name.starts_with("__")
+      && !matches!(name, "size" | "texel" | "texture")
+      && !name.ends_with("_size");
+   let Some(image) = parse_image(image).filter(|_| readable) else {
+      warn!("theme shader: can't read @image {name}");
+      return;
+   };
+   if images.iter().any(|(taken, _)| taken == name) {
+      warn!("theme shader: @image {name} is named twice, the first one counts");
+   } else if images.len() >= MAX_IMAGES {
+      warn!("theme shader: more than {MAX_IMAGES} named @image tags, {name} left out");
+   } else {
+      images.push((name.to_owned(), image));
+   }
 }
 
 /// Reads `@image` as a file name or a `data:` URL, bare, quoted or in
@@ -539,6 +616,7 @@ pub fn extract(css: &str) -> (String, Option<ShaderSource>) {
                code:   css[open + 1..close].to_owned(),
                line:   u32::try_from(line).unwrap_or(u32::MAX),
                params: Vec::new(),
+               images: Vec::new(),
             };
             if name.eq_ignore_ascii_case("background") {
                background = Some(source);
@@ -735,6 +813,7 @@ mod tests {
       assert_eq!(theme.resolution, Some(50));
       assert_eq!(theme.backdrop, Some(Backdrop::Blur));
       assert_eq!(theme.image.as_deref(), Some("forest.jpg"));
+      assert!(theme.images.is_empty());
       assert_eq!(theme.mode, Some(Mode::Light));
       let css = |text: &str| parse_css(text).resolution;
       let names = |text: &str| {
@@ -759,6 +838,34 @@ mod tests {
       assert_eq!(css("/* @resolution 300% */"), Some(100));
       assert_eq!(css("/* @resolution low */"), None);
       assert_eq!(parse_css("/* @backdrop frosted */").backdrop, None);
+   }
+
+   #[test]
+   fn reads_named_pictures() {
+      let theme = parse_css(
+         "/**
+ * @image sky.png
+ * @image clouds \"soft clouds.png\"
+ * @image moon url(moon.jpg)
+ * @image clouds other.png
+ * @image size big.png
+ * @image moon_size m.png
+ * @image 2d flat.png
+ * @image later.png
+ */",
+      );
+      assert_eq!(theme.image.as_deref(), Some("sky.png"));
+      assert_eq!(theme.images, [
+         ("clouds".to_owned(), "soft clouds.png".to_owned()),
+         ("moon".to_owned(), "moon.jpg".to_owned()),
+      ]);
+      let many = (0..=MAX_IMAGES)
+         .map(|i| format!(" * @image p{i} p{i}.png\n"))
+         .collect::<String>();
+      assert_eq!(parse_css(&format!("/*\n{many}*/")).images.len(), MAX_IMAGES);
+      let json = parse_json(r#"{ "images": { "moon": "moon.png", "size": "x.png" } }"#)
+         .expect("json theme");
+      assert_eq!(json.images, [("moon".to_owned(), "moon.png".to_owned())]);
    }
 
    #[test]
@@ -802,6 +909,7 @@ mod tests {
             code:   "x".to_owned(),
             line:   1,
             params: Vec::new(),
+            images: Vec::new(),
          })
       );
       assert_eq!(theme.params, vec![Param {

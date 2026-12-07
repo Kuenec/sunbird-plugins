@@ -1,7 +1,8 @@
-//! The picture a theme's `@image` names, which its background shader reads
-//! with `sunbird_image`. It comes from a file in the themes folder or a
-//! `data:` URL, is decoded from PNG or JPEG to RGBA, and shrinks to fit what
-//! every GPU can read.
+//! The pictures a theme's `@image` tags name, which its background shader
+//! reads with `sunbird_image`. Each comes from a file in the themes folder or
+//! a `data:` URL, is decoded from PNG or JPEG to RGBA, and shrinks to fit
+//! what every GPU can read. Several are packed into one, so the shader still
+//! reads a single texture.
 
 use std::{
    fs,
@@ -209,14 +210,110 @@ fn to_rgba(pixels: &[u8], channels: usize, width: u32, height: u32) -> Result<Pi
    })
 }
 
+/// Puts `pictures` side by side in one, on shelves, and gives where each one
+/// sits: left, top, width and height. When they don't fit in [`MAX_SIDE`]
+/// square, they all shrink by the same whole factor until they do. A single
+/// picture comes back as it is.
+pub fn pack(mut pictures: Vec<Picture>) -> (Picture, Vec<[u32; 4]>) {
+   if pictures.len() <= 1 {
+      let picture = pictures.pop().unwrap_or_else(Picture::missing);
+      let rect = [0, 0, picture.width, picture.height];
+      return (picture, vec![rect]);
+   }
+   let mut factor = 1;
+   let (width, height, rects) = loop {
+      let sizes: Vec<(u32, u32)> = pictures
+         .iter()
+         .map(|picture| shrunk_size(picture, factor))
+         .collect();
+      if let Some(placed) = place(&sizes) {
+         break placed;
+      }
+      factor += 1;
+   };
+   let mut rgba = vec![0; width as usize * height as usize * 4];
+   for (picture, &[left, top, w, h]) in pictures.into_iter().zip(&rects) {
+      let picture = if factor > 1 {
+         shrink_by(&picture, factor)
+      } else {
+         picture
+      };
+      let row = w as usize * 4;
+      for y in 0..h as usize {
+         let at = ((top as usize + y) * width as usize + left as usize) * 4;
+         rgba[at..at + row].copy_from_slice(&picture.rgba[y * row..(y + 1) * row]);
+      }
+   }
+   (
+      Picture {
+         width,
+         height,
+         rgba,
+      },
+      rects,
+   )
+}
+
+/// Where pictures of `sizes` go on shelves, the tallest first: the width and
+/// height they take and each one's rectangle, or `None` when they don't fit
+/// in [`MAX_SIDE`] square. Shelves start about as wide as a square of their
+/// area, then as wide as allowed.
+fn place(sizes: &[(u32, u32)]) -> Option<(u32, u32, Vec<[u32; 4]>)> {
+   let widest = sizes.iter().map(|&(width, _)| width).max().unwrap_or(1);
+   let area: u64 = sizes
+      .iter()
+      .map(|&(width, height)| u64::from(width) * u64::from(height))
+      .sum();
+   let square = u32::try_from(area.isqrt()).unwrap_or(MAX_SIDE);
+   [square.max(widest), MAX_SIDE]
+      .into_iter()
+      .filter(|&width| widest <= width && width <= MAX_SIDE)
+      .find_map(|width| shelves(sizes, width))
+}
+
+fn shelves(sizes: &[(u32, u32)], width: u32) -> Option<(u32, u32, Vec<[u32; 4]>)> {
+   let mut order: Vec<usize> = (0..sizes.len()).collect();
+   order.sort_by_key(|&i| std::cmp::Reverse(sizes[i].1));
+   let mut rects = vec![[0; 4]; sizes.len()];
+   let (mut x, mut top, mut shelf, mut used) = (0, 0, 0, 0);
+   for i in order {
+      let (w, h) = sizes[i];
+      if x + w > width {
+         top += shelf;
+         x = 0;
+         shelf = 0;
+      }
+      rects[i] = [x, top, w, h];
+      x += w;
+      shelf = shelf.max(h);
+      used = used.max(x);
+   }
+   let height = top + shelf;
+   (height <= MAX_SIDE).then_some((used, height, rects))
+}
+
+/// The size [`shrink_by`] gives `picture`.
+fn shrunk_size(picture: &Picture, factor: u32) -> (u32, u32) {
+   (
+      (picture.width / factor).max(1),
+      (picture.height / factor).max(1),
+   )
+}
+
 /// Shrinks `picture` by a whole factor until its longest side fits
-/// [`MAX_SIDE`], each pixel the mean of the block it stands for.
+/// [`MAX_SIDE`].
 fn shrink(picture: Picture) -> Picture {
    let longest = picture.width.max(picture.height);
    if longest <= MAX_SIDE {
       return picture;
    }
-   let factor = longest.div_ceil(MAX_SIDE) as usize;
+   shrink_by(&picture, longest.div_ceil(MAX_SIDE))
+}
+
+/// Shrinks `picture` `factor` times, each pixel the mean of the block it
+/// stands for.
+fn shrink_by(picture: &Picture, factor: u32) -> Picture {
+   let factor = factor.max(1) as usize;
    let (from_width, from_height) = (picture.width as usize, picture.height as usize);
    let (width, height) = ((from_width / factor).max(1), (from_height / factor).max(1));
    let mut rgba = Vec::with_capacity(width * height * 4);
@@ -321,5 +418,50 @@ mod tests {
       assert_eq!((small.width, small.height), (2731, 1));
       assert_eq!(small.rgba.len(), 2731 * 4);
       assert!(small.rgba.iter().all(|&sample| sample == 200));
+   }
+
+   /// A `width` by `height` picture of one color.
+   fn plain(width: u32, height: u32, color: [u8; 4]) -> Picture {
+      Picture {
+         width,
+         height,
+         rgba: color.repeat(width as usize * height as usize),
+      }
+   }
+
+   #[test]
+   fn pictures_pack_into_one() {
+      let alone = plain(3, 2, [1, 2, 3, 4]);
+      assert_eq!(pack(vec![alone.clone()]), (alone, vec![[0, 0, 3, 2]]));
+      let colors = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 128]];
+      let (atlas, rects) = pack(vec![
+         plain(4, 2, colors[0]),
+         plain(3, 5, colors[1]),
+         plain(1, 1, colors[2]),
+      ]);
+      assert_eq!(rects.len(), 3);
+      for (i, (&[left, top, width, height], color)) in rects.iter().zip(colors).enumerate() {
+         assert!(left + width <= atlas.width && top + height <= atlas.height);
+         for &[other_left, other_top, other_width, other_height] in &rects[i + 1..] {
+            let apart = left + width <= other_left
+               || other_left + other_width <= left
+               || top + height <= other_top
+               || other_top + other_height <= top;
+            assert!(apart, "{rects:?}");
+         }
+         let corner = ((top + height - 1) * atlas.width + left + width - 1) as usize * 4;
+         assert_eq!(atlas.rgba[corner..corner + 4], color);
+      }
+      assert_eq!(rects[1][2..], [3, 5]);
+   }
+
+   #[test]
+   fn pictures_too_big_together_shrink_together() {
+      assert!(place(&[(MAX_SIDE, MAX_SIDE), (MAX_SIDE, 1)]).is_none());
+      let wide = || plain(MAX_SIDE, MAX_SIDE / 2 + 1, [9, 9, 9, 255]);
+      let (atlas, rects) = pack(vec![wide(), wide(), plain(2, 2, [1, 1, 1, 255])]);
+      assert!(atlas.width <= MAX_SIDE && atlas.height <= MAX_SIDE);
+      assert_eq!(rects[0][2..], [MAX_SIDE / 2, MAX_SIDE / 4]);
+      assert_eq!(rects[2][2..], [1, 1]);
    }
 }

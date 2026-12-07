@@ -37,7 +37,10 @@ use naga::{
 };
 
 use crate::{
-   css::ShaderSource,
+   css::{
+      Placed,
+      ShaderSource,
+   },
    events::Signals,
    params::Ty,
    picture::Picture,
@@ -99,24 +102,23 @@ fn sunbird_buffer(p: vec2f) -> vec4f {
 }
 ";
 
-/// What a shader reads the theme's `@image` through, appended when the
-/// theme's code names it. `sunbird_image` takes coordinates from the
-/// picture's top left (0 to 1) and blends the four nearest pixels by hand:
-/// naga writes samplers for D3D12's sampler heap, which D3D11 lacks.
-/// `sunbird_cover` gives the coordinates where a window pixel falls when the
-/// picture covers the window, as CSS `background-size: cover` does.
+/// What a shader reads the theme's `@image` tags through, appended when the
+/// theme's code names them, with [`image_prelude`]'s functions for each
+/// picture. `sunbird_rect_image` takes coordinates from a picture's top left
+/// (0 to 1) and blends the four nearest pixels by hand, never past the
+/// picture's edge: naga writes samplers for D3D12's sampler heap, which D3D11
+/// lacks. `sunbird_rect_cover` gives the coordinates where a window pixel
+/// falls when a picture of `size` covers the window, as CSS
+/// `background-size: cover` does.
 const IMAGE_PRELUDE: &str = "
 @group(0) @binding(2) var sunbird_image_texture: texture_2d<f32>;
-fn sunbird_image_size() -> vec2f {
-   return vec2f(textureDimensions(sunbird_image_texture));
-}
 fn sunbird_image_texel(p: vec2i) -> vec4f {
    let last = vec2i(textureDimensions(sunbird_image_texture)) - vec2i(1);
    return textureLoad(sunbird_image_texture, clamp(p, vec2i(0), last), 0);
 }
-fn sunbird_image(uv: vec2f) -> vec4f {
-   let q = uv * sunbird_image_size() - vec2f(0.5);
-   let i = vec2i(floor(q));
+fn sunbird_rect_image(rect: vec4f, uv: vec2f) -> vec4f {
+   let q = clamp(uv * rect.zw - vec2f(0.5), vec2f(0.0), rect.zw - vec2f(1.0));
+   let i = vec2i(rect.xy + floor(q));
    let f = q - floor(q);
    return mix(
       mix(sunbird_image_texel(i), sunbird_image_texel(i + vec2i(1, 0)), f.x),
@@ -124,12 +126,53 @@ fn sunbird_image(uv: vec2f) -> vec4f {
       f.y,
    );
 }
-fn sunbird_cover(p: vec2f) -> vec2f {
-   let size = sunbird_image_size();
+fn sunbird_rect_cover(size: vec2f, p: vec2f) -> vec2f {
    let scale = max(sunbird.resolution.x / size.x, sunbird.resolution.y / size.y);
    return (p - 0.5 * sunbird.resolution) / (size * scale) + vec2f(0.5);
 }
 ";
+
+/// [`IMAGE_PRELUDE`] and what reads each of `images`: `sunbird_image`,
+/// `sunbird_image_size` and `sunbird_cover` for the unnamed `@image`, the
+/// whole texture when nothing places it, and `sunbird_image_<name>`,
+/// `sunbird_image_<name>_size` and `sunbird_cover_<name>` for each named one.
+fn image_prelude(images: &[Placed]) -> String {
+   let mut out = IMAGE_PRELUDE.to_owned();
+   let vec4 = |[x, y, w, h]: [u32; 4]| format!("vec4f({x}.0, {y}.0, {w}.0, {h}.0)");
+   let (rect, size) = match images.iter().find(|image| image.name.is_empty()) {
+      Some(&Placed {
+         rect: rect @ [_, _, w, h],
+         ..
+      }) => (vec4(rect), format!("vec2f({w}.0, {h}.0)")),
+      None => {
+         (
+            "vec4f(vec2f(0.0), sunbird_image_size())".to_owned(),
+            "vec2f(textureDimensions(sunbird_image_texture))".to_owned(),
+         )
+      },
+   };
+   let _ = write!(
+      out,
+      "fn sunbird_image_size() -> vec2f {{ return {size}; }}
+fn sunbird_image(uv: vec2f) -> vec4f {{ return sunbird_rect_image({rect}, uv); }}
+fn sunbird_cover(p: vec2f) -> vec2f {{ return sunbird_rect_cover(sunbird_image_size(), p); }}
+"
+   );
+   for Placed { name, rect } in images.iter().filter(|image| !image.name.is_empty()) {
+      let [_, _, w, h] = *rect;
+      let rect = vec4(*rect);
+      let _ = write!(
+         out,
+         "fn sunbird_image_{name}_size() -> vec2f {{ return vec2f({w}.0, {h}.0); }}
+fn sunbird_image_{name}(uv: vec2f) -> vec4f {{ return sunbird_rect_image({rect}, uv); }}
+fn sunbird_cover_{name}(p: vec2f) -> vec2f {{
+   return sunbird_rect_cover(sunbird_image_{name}_size(), p);
+}}
+"
+      );
+   }
+   out
+}
 
 const VERTEX_ENTRY: &str = "sunbird_fullscreen";
 /// The optional pass drawing into the buffer, before the main one.
@@ -650,7 +693,7 @@ fn check(source: &ShaderSource, resolution: u8) -> Result<(Checked, ModuleInfo),
       full.push_str(BUFFER_PRELUDE);
    }
    if reads_image(source) {
-      full.push_str(IMAGE_PRELUDE);
+      full.push_str(&image_prelude(&source.images));
    }
    if stretch {
       // Window pixels to buffer pixels; at 100 percent `pos.xy` itself.
@@ -1267,6 +1310,7 @@ mod tests {
          code:   code.to_owned(),
          line:   10,
          params: Vec::new(),
+         images: Vec::new(),
       }
    }
 
@@ -1741,6 +1785,37 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       // At a lower resolution the picture is read in the pass drawing small.
       spirv(&source(code), 50).expect("writes SPIR-V at 50%");
       msl(&source(code), 50).expect("writes Metal at 50%");
+   }
+
+   #[test]
+   fn a_shader_can_read_named_pictures() {
+      let code = "
+@fragment
+fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+   let moon = sunbird_image_moon(sunbird_cover_moon(pos.xy)) * sunbird_image_moon_size().x;
+   return sunbird_image(sunbird_cover(pos.xy)) + moon;
+}
+";
+      let mut shader = source(code);
+      assert!(reads_image(&shader));
+      assert!(check(&shader, 100).is_err(), "no picture named moon");
+      // Before the pictures are loaded, as after.
+      for rect in [[0; 4], [16, 0, 8, 8]] {
+         shader.images = vec![
+            Placed {
+               name: String::new(),
+               rect: [0, 0, 16, 9],
+            },
+            Placed {
+               name: "moon".to_owned(),
+               rect,
+            },
+         ];
+         spirv(&shader, 100).expect("writes SPIR-V");
+         msl(&shader, 100).expect("writes Metal");
+         #[cfg(windows)]
+         compile(&translate(&shader, 100).expect("translates")).expect("compiles");
+      }
    }
 
    /// Trails: `state` fades what it drew and adds a dot under the mouse,
