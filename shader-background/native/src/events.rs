@@ -35,6 +35,8 @@ pub struct Signals {
    pub dm:            f32,
    pub sent:          f32,
    pub typing:        f32,
+   pub typed:         f32,
+   pub began_typing:  f32,
    pub voice_changed: f32,
    pub in_voice:      f32,
    pub messages:      f32,
@@ -48,6 +50,8 @@ impl Default for Signals {
          dm:            NEVER,
          sent:          NEVER,
          typing:        NEVER,
+         typed:         NEVER,
+         began_typing:  NEVER,
          voice_changed: NEVER,
          in_voice:      0.0,
          messages:      0.0,
@@ -63,23 +67,30 @@ enum Stamp {
    Dm,
    Sent,
    Typing,
+   /// You started typing, on this device or another.
+   Typed,
+   /// The first of a run of your typing notices.
+   Began,
    Voice,
 }
 
 /// Microseconds after [`EPOCH`] plus one, so zero means never.
-static STAMPS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static STAMPS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 static EPOCH: OnceLock<Instant> = OnceLock::new();
 /// Whether a theme shader draws, so busy accounts don't parse every message
 /// for nothing.
 static LISTENING: AtomicBool = AtomicBool::new(false);
 static IN_VOICE: AtomicBool = AtomicBool::new(false);
+/// Discord shows someone typing for ten seconds after each notice. Yours
+/// less than this apart are one run, which `began_typing` counts from.
+const RUN_GAP: Duration = Duration::from_secs(15);
 /// Messages from others seen while listening, wrapping, for shaders that
 /// place each one somewhere new.
 static MESSAGES: AtomicU16 = AtomicU16::new(0);
 /// The signed-in user and this client's gateway session, from `READY`.
 /// Sunbird read the user from Discord's database before `READY`; a library
-/// can't, so until the plugin sees one, your own messages count as others'
-/// and mentions of you aren't told apart.
+/// can't, so until the plugin sees one, your own messages and typing count
+/// as others' and mentions of you aren't told apart.
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 struct Session {
@@ -162,6 +173,8 @@ pub fn signals() -> Signals {
       dm:            since(Stamp::Dm),
       sent:          since(Stamp::Sent),
       typing:        since(Stamp::Typing),
+      typed:         since(Stamp::Typed),
+      began_typing:  since(Stamp::Began),
       voice_changed: since(Stamp::Voice),
       in_voice:      f32::from(u8::from(IN_VOICE.load(Ordering::Acquire))),
       messages:      f32::from(MESSAGES.load(Ordering::Acquire)),
@@ -235,9 +248,20 @@ fn typing(data: &str) {
    let Ok(typing) = serde_json::from_str::<Typing>(data) else {
       return;
    };
-   if snowflake(&typing.user_id) != me() {
+   let me = me();
+   if me.is_some() && snowflake(&typing.user_id) == me {
+      typed();
+   } else {
       stamp(Stamp::Typing);
    }
+}
+
+fn typed() {
+   let last = STAMPS[Stamp::Typed as usize].load(Ordering::Acquire);
+   if last == 0 || elapsed().saturating_sub(Duration::from_micros(last - 1)) >= RUN_GAP {
+      stamp(Stamp::Began);
+   }
+   stamp(Stamp::Typed);
 }
 
 fn voice(data: &str) {
@@ -314,7 +338,13 @@ mod tests {
       assert_eq!(after_own.messages, 2.0, "your own messages aren't counted");
 
       feed("TYPING_START", r#"{"user_id":"42","channel_id":"5"}"#);
-      assert_eq!(signals().typing, NEVER);
+      let after_typed = signals();
+      assert_eq!(after_typed.typing, NEVER);
+      assert!(after_typed.typed < 1.0 && after_typed.began_typing < 1.0);
+      std::thread::sleep(Duration::from_millis(20));
+      feed("TYPING_START", r#"{"user_id":"42","channel_id":"5"}"#);
+      let again = signals();
+      assert!(again.began_typing > again.typed, "one run of typing");
       feed("TYPING_START", r#"{"user_id":"7","channel_id":"5"}"#);
       assert!(signals().typing < 1.0);
 

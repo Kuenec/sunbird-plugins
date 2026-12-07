@@ -59,6 +59,8 @@ struct Sunbird {
    dm: f32,
    sent: f32,
    typing: f32,
+   typed: f32,
+   began_typing: f32,
    voice_changed: f32,
    in_voice: f32,
    messages: f32,
@@ -247,7 +249,7 @@ pub struct Uniforms {
    /// theme with a `state` pass.
    pub frame:      f32,
    /// Brings `date` to the 16 bytes a `vec4f` starts on.
-   pub padding:    [f32; 3],
+   pub padding:    [f32; 1],
    /// The local date and time, as Shadertoy's `iDate`: year, month from 0,
    /// day of the month and seconds since midnight.
    pub date:       [f32; 4],
@@ -1347,7 +1349,7 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       assert!(metal.source.contains(&reads), "{}", metal.source);
       // naga pads the block to WGSL's layout, which `Uniforms` follows.
       assert!(
-         metal.source.contains("float frame;\n    char _pad15[12];"),
+         metal.source.contains("float frame;\n    char _pad17[4];"),
          "{}",
          metal.source
       );
@@ -1592,6 +1594,10 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
          ("mouse_down", std::mem::offset_of!(Uniforms, mouse_down)),
          ("message", discord + std::mem::offset_of!(Signals, message)),
          (
+            "began_typing",
+            discord + std::mem::offset_of!(Signals, began_typing),
+         ),
+         (
             "in_voice",
             discord + std::mem::offset_of!(Signals, in_voice),
          ),
@@ -1664,7 +1670,8 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
    let ping = exp(-sunbird.mention * 2.0) + exp(-sunbird.message * 4.0) * 0.3;
    let call = sunbird.in_voice * (0.5 + 0.5 * sin(sunbird.time));
    let fresh = fract(sunbird.messages * 0.618) + step(sunbird.sent, 1.0) + sunbird.dm;
-   return vec4f(ping, call, fresh + sunbird.typing + sunbird.voice_changed, 1.0);
+   let chat = sunbird.typing + sunbird.typed + sunbird.began_typing + sunbird.voice_changed;
+   return vec4f(ping, call, fresh + chat, 1.0);
 }
 ";
       #[cfg(windows)]
