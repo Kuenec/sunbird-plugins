@@ -1,7 +1,11 @@
+/// Plain text for hosts that cannot draw Discord markup themselves.
 mod markup;
 
 use std::{
-   cell::RefCell,
+   cell::{
+      Cell as Flag,
+      RefCell,
+   },
    collections::{
       HashMap,
       HashSet,
@@ -224,7 +228,14 @@ thread_local! {
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static NAMES: RefCell<Names> = RefCell::new(Names::default());
+   /// Whether the host draws Discord markup under messages, naming mentions
+   /// and dating timestamps itself.
+   static HOST_MARKUP: Flag<bool> = const { Flag::new(false) };
 }
+
+/// The decoration whose text the host draws as Discord markup. Hosts from
+/// before it refuse the name, and then this plugin draws plain text itself.
+const MARKUP: &str = "message-content-markup";
 
 /// Names for the mentions in edit history, read from Phoenix's cache once each.
 #[derive(Default)]
@@ -659,6 +670,50 @@ fn clock(at: u64) -> String {
    format!("{hour:02}:{minute:02}")
 }
 
+/// `text` with Discord's markdown and token characters escaped, for names
+/// shown as they are.
+fn escape(text: &str) -> String {
+   let mut out = String::with_capacity(text.len());
+   for c in text.chars() {
+      if "\\*_~|`<>[]#-:@".contains(c) {
+         out.push('\\');
+      }
+      out.push(c);
+   }
+   out
+}
+
+/// `text` then `note`, on a line of its own after a heading, subtext or code
+/// block, which would otherwise draw it in their style.
+fn after(text: &str, note: &str) -> String {
+   let last = text.lines().last().unwrap_or_default().trim();
+   if last.starts_with('#') || last.starts_with("-# ") || last.ends_with("```") {
+      format!("{text}\n{note}")
+   } else {
+      format!("{text} · {note}")
+   }
+}
+
+/// The edit history as Discord markup, each version with when it changed in
+/// the reader's own time zone.
+fn history_markup(entry: &Entry) -> String {
+   entry
+      .changes
+      .iter()
+      .map(|change| {
+         let at = change.at / 1000;
+         if change.removed {
+            format!("Removed {} · <t:{at}:t>", escape(&change.text))
+         } else if change.text.trim().is_empty() {
+            format!("(empty) · edited <t:{at}:t>")
+         } else {
+            after(&change.text, &format!("edited <t:{at}:t>"))
+         }
+      })
+      .collect::<Vec<_>>()
+      .join("\n")
+}
+
 fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
    let at = now();
    entry
@@ -896,7 +951,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.10",
+   version: "0.4.11",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -920,8 +975,19 @@ impl Plugin for MessageLogger {
          intercept(Hook::Bulk.into(), Event::MessageDeleteBulk.name(), all)?,
          subscribe(Hook::Ready.into(), Event::Ready.name(), all)?,
       ];
-      let history = decorate(Hook::History.into(), Decoration::MessageContent.name(), 1)?;
-      let deleted = decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?;
+      let (history, deleted) = match decorate(Hook::History.into(), MARKUP, 1) {
+         Ok(history) => {
+            HOST_MARKUP.set(true);
+            (history, decorate(Hook::Deleted.into(), MARKUP, 1)?)
+         },
+         Err(_) => {
+            HOST_MARKUP.set(false);
+            (
+               decorate(Hook::History.into(), Decoration::MessageContent.name(), 1)?,
+               decorate(Hook::Deleted.into(), Decoration::MessageContent.name(), 1)?,
+            )
+         },
+      };
       HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
 
@@ -1160,6 +1226,17 @@ impl Plugin for MessageLogger {
             if !options.keep_edits || entry.changes.is_empty() {
                return None;
             }
+            let color = entry.deleted_at.is_some().then_some(RED);
+            if HOST_MARKUP.get() {
+               return Some(Rendered {
+                  pieces: vec![Piece {
+                     text: history_markup(&entry),
+                     color,
+                     icons: Vec::new(),
+                  }],
+                  tint: None,
+               });
+            }
             let guild = entry.guild;
             let (text, missing) = NAMES.with_borrow_mut(|names| {
                // Asked per server, so a user named elsewhere still gets this
@@ -1176,11 +1253,7 @@ impl Plugin for MessageLogger {
             Some(Rendered {
                pieces: vec![Piece {
                   text,
-                  color: if entry.deleted_at.is_some() {
-                     Some(RED)
-                  } else {
-                     None
-                  },
+                  color,
                   icons: Vec::new(),
                }],
                tint:   None,
@@ -1190,7 +1263,11 @@ impl Plugin for MessageLogger {
             let at = entry.deleted_at?;
             Some(Rendered {
                pieces: vec![Piece {
-                  text:  format!("Deleted · {}", clock(at)),
+                  text:  if HOST_MARKUP.get() {
+                     format!("Deleted · <t:{}:t>", at / 1000)
+                  } else {
+                     format!("Deleted · {}", clock(at))
+                  },
                   color: Some(RED),
                   icons: Vec::new(),
                }],
