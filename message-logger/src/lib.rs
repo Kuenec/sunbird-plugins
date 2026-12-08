@@ -278,13 +278,26 @@ struct State {
 
 impl State {
    fn slot(&mut self, id: u64) -> &mut Entry {
-      if !self.seen.contains_key(&id)
-         && self.seen.len() >= LIMIT
-         && let Some(oldest) = self.seen.keys().next().copied()
-      {
-         self.seen.remove(&oldest);
+      if !self.seen.contains_key(&id) && self.seen.len() >= LIMIT {
+         self.evict();
       }
       self.seen.entry(id).or_default()
+   }
+
+   /// Drops the oldest eighth of the kept messages, those without history
+   /// first. Desktop hands this plugin every signed-in account's messages, so
+   /// the limit fills once per account faster, and a `HashMap`'s first key
+   /// could be any message, one edited a moment ago or one with history.
+   fn evict(&mut self) {
+      let mut ids = self
+         .seen
+         .iter()
+         .map(|(id, entry)| (has_history(entry), *id))
+         .collect::<Vec<_>>();
+      ids.sort_unstable();
+      for (_, id) in ids.into_iter().take(LIMIT / 8) {
+         self.seen.remove(&id);
+      }
    }
 
    fn new() -> State {
@@ -565,21 +578,15 @@ fn cutoff(options: &Options) -> u64 {
    }
 }
 
+/// Follows the account in front and adds its saved history. What is kept
+/// stays through a switch: desktop keeps every signed-in account syncing, so
+/// their events all reach this plugin whichever one is in front, and a message
+/// has the same id for each of them.
 fn bind(id: Option<u64>) {
    let Some(id) = id else {
       return;
    };
-   let state = STATE.with_borrow_mut(|state| {
-      if state.account == Some(id) {
-         return None;
-      }
-      if state.account.is_some() {
-         state.seen.clear();
-      }
-      state.account = Some(id);
-      Some(())
-   });
-   if state.is_none() {
+   if STATE.with_borrow_mut(|state| state.account.replace(id)) == Some(id) {
       return;
    }
    let options = Options::load();
@@ -772,9 +779,18 @@ fn clear_saved() {
          }
       });
    }
+   // Memory holds every account's history, so every account's saved copy goes.
+   let current = STATE
+      .with_borrow(|state| state.account)
+      .map(|account| format!("{SAVED}{account}"));
+   for key in storage::keys() {
+      if key.starts_with(SAVED) && current.as_ref() != Some(&key) {
+         storage::delete(&key);
+      }
+   }
    // `storage::delete` reports no disk failure, and `set` does.
-   if let Some(account) = STATE.with_borrow(|state| state.account)
-      && let Err(err) = storage::set(&format!("{SAVED}{account}"), "[]")
+   if let Some(key) = current
+      && let Err(err) = storage::set(&key, "[]")
    {
       write(Level::Warn, &format!("clearing history: {err}"));
       toast("Couldn't clear the saved history");
@@ -880,7 +896,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.9",
+   version: "0.4.10",
    author: "amaanq",
    tags: Hook,
    settings: Options,
