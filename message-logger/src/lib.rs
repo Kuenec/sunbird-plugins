@@ -64,9 +64,14 @@ use sunbird::plugin::{
       Snowflake,
    },
    ui::{
+      Action,
+      Choice,
       Decorator,
+      MessageAction,
       Piece,
       Rendered,
+      add_message_action,
+      choose,
       decorate,
       toast,
    },
@@ -165,6 +170,8 @@ enum Hook {
    DeleteConfirm,
    Restore,
    Names,
+   RemoveDeleted,
+   ClearLogs,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -227,6 +234,7 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static NAMES: RefCell<Names> = RefCell::new(Names::default());
    /// Whether the host draws Discord markup under messages, naming mentions
    /// and dating timestamps itself.
@@ -799,6 +807,11 @@ fn unmark_deleted(id: u64) {
    if !unmarked {
       return;
    }
+   redraw(id);
+   save();
+}
+
+fn redraw(id: u64) {
    for decorator in [&HISTORY, &DELETED] {
       decorator.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
@@ -806,33 +819,76 @@ fn unmark_deleted(id: u64) {
          }
       });
    }
-   save();
+}
+
+/// Takes a kept copy of a deleted message out of Phoenix's store. The plugin
+/// dropped the delete that would have done it, and a queued one reaches no
+/// plugin, so it is not kept again.
+fn take_down(id: u64, channel: Option<u64>, guild: Option<u64>) {
+   let Some(channel) = channel else {
+      return;
+   };
+   let guild = guild.map_or_else(String::new, |guild| format!(r#","guild_id":"{guild}""#));
+   let delete = format!(r#"{{"id":"{id}","channel_id":"{channel}"{guild}}}"#);
+   if enqueue(Event::MessageDelete.name(), &delete).is_err() {
+      write(Level::Warn, "Could not take down a kept message");
+   }
+}
+
+/// What [`forget`] found for a message.
+enum Forgotten {
+   Nothing,
+   /// Still on the server, so its text stays for the next edit to be logged against.
+   Live,
+   Deleted {
+      channel: Option<u64>,
+      guild:   Option<u64>,
+   },
+}
+
+/// Drops message `id`'s deleted mark and edit history from memory and its
+/// drawings. The caller saves.
+fn forget(id: u64) -> Forgotten {
+   let forgotten = STATE.with_borrow_mut(|state| {
+      let Some(entry) = state.seen.get_mut(&id).filter(|entry| has_history(entry)) else {
+         return Forgotten::Nothing;
+      };
+      if entry.deleted_at.is_none() {
+         entry.changes.clear();
+         return Forgotten::Live;
+      }
+      let (channel, guild) = (entry.channel, entry.guild);
+      state.seen.remove(&id);
+      Forgotten::Deleted { channel, guild }
+   });
+   match forgotten {
+      Forgotten::Nothing => {},
+      Forgotten::Live => redraw(id),
+      Forgotten::Deleted { channel, guild } => {
+         redraw(id);
+         take_down(id, channel, guild);
+      },
+   }
+   forgotten
+}
+
+fn remove(id: u64) {
+   if !matches!(forget(id), Forgotten::Nothing) {
+      save();
+   }
 }
 
 fn clear_saved() {
-   let ids = STATE.with_borrow_mut(|state| {
-      let mut ids = Vec::new();
-      for (id, entry) in state.seen.iter() {
-         if has_history(entry) {
-            ids.push(*id);
-         }
-      }
-      for id in &ids {
-         state.seen.remove(id);
-      }
-      ids
+   let ids = STATE.with_borrow(|state| {
+      state
+         .seen
+         .iter()
+         .filter(|(_, entry)| has_history(entry))
+         .map(|(id, _)| *id)
+         .collect::<Vec<_>>()
    });
-   for id in &ids {
-      HISTORY.with_borrow(|decorator| {
-         if let Some(decorator) = decorator.as_ref() {
-            decorator.invalidate(Some(*id));
-         }
-      });
-      DELETED.with_borrow(|decorator| {
-         if let Some(decorator) = decorator.as_ref() {
-            decorator.invalidate(Some(*id));
-         }
-      });
+   for id in ids {
+      forget(id);
    }
    // Memory holds every account's history, so every account's saved copy goes.
    let current = STATE
@@ -849,9 +905,50 @@ fn clear_saved() {
    {
       write(Level::Warn, &format!("clearing history: {err}"));
       toast("Couldn't clear the saved history");
-      return;
    }
-   toast("Cleared the saved history");
+}
+
+async fn confirm_clear() {
+   let options = vec![
+      Choice {
+         label:  "Clear".to_owned(),
+         icon:   None,
+         danger: true,
+      },
+      Choice {
+         label:  "Cancel".to_owned(),
+         icon:   None,
+         danger: false,
+      },
+   ];
+   let picked = choose(
+      Some("Clear Message Logs?".to_owned()),
+      Some(
+         "Forgets every deleted message and edit history Message Logger kept, saved ones \
+          included"
+            .to_owned(),
+      ),
+      options,
+   )
+   .await;
+   if picked == Some(0) {
+      clear_saved();
+   }
+}
+
+fn add_menu_row(tag: Hook, label: &str, danger: bool) -> Option<Action> {
+   add_message_action(tag.into(), &MessageAction {
+      row:         Choice {
+         label: label.to_owned(),
+         icon: None,
+         danger,
+      },
+      priority:    0,
+      conditional: true,
+      children:    Vec::new(),
+   })
+   .inspect_err(|err| write(Level::Warn, &format!("message menu is unavailable ({err:?})")))
+   .ok()
 }
 
 fn query_pairs(request: &DiscordRequest) -> Vec<(String, String)> {
@@ -951,7 +1048,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.11",
+   version: "0.4.14",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -990,6 +1087,13 @@ impl Plugin for MessageLogger {
       };
       HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
+      // Clear shows only on messages this plugin keeps something for, rather
+      // than on every message.
+      let menu = [
+         add_menu_row(Hook::RemoveDeleted, "Remove Deleted Message", true),
+         add_menu_row(Hook::ClearLogs, "Clear Message Logs", true),
+      ];
+      MENU.set(menu.into_iter().flatten().collect());
 
       let messages_get = intercept_responses(Hook::MessagesGet.into(), &Route {
          method:   Some(Method::Get),
@@ -1452,6 +1556,37 @@ impl Plugin for MessageLogger {
    async fn setting_pressed(key: String) {
       if key == "clearSaved" {
          clear_saved();
+      }
+   }
+
+   fn action_visible(tag: Hook, message: &Message) -> bool {
+      let Some(id) = message.id() else {
+         return false;
+      };
+      let shown: fn(&Entry) -> bool = match tag {
+         Hook::RemoveDeleted => |entry| entry.deleted_at.is_some(),
+         Hook::ClearLogs => has_history,
+         _ => return false,
+      };
+      ensure_account();
+      let options = Options::load();
+      STATE.with_borrow(|state| {
+         state
+            .seen
+            .get(&id)
+            .is_some_and(|entry| shown(entry) && !excluded_entry(&options, entry, state.account))
+      })
+   }
+
+   async fn message_action(tag: Hook, _child: Option<u32>, message: &Message) {
+      match tag {
+         Hook::RemoveDeleted => {
+            if let Some(id) = message.id() {
+               remove(id);
+            }
+         },
+         Hook::ClearLogs => confirm_clear().await,
+         _ => {},
       }
    }
 }
