@@ -104,6 +104,25 @@ static FOUND: OnceLock<DirectxClear> = OnceLock::new();
 /// Sunbird's themes folder, for `@image` files.
 static THEMES: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+/// Whether Sunbird was told this library draws behind the window since it
+/// last stopped.
+static SAID_DRAWING: AtomicBool = AtomicBool::new(false);
+
+/// Called where a draw took over the window's clear, which an armed draw
+/// makes opaque even before its shader compiles: tells Sunbird once, so a
+/// shader theme's surfaces can be translucent.
+pub fn owns_clear() {
+   if !SAID_DRAWING.swap(true, Ordering::AcqRel) {
+      crate::backdrop(true, None);
+   }
+}
+
+/// Tells Sunbird the window's clear is GPUI's again, transparent, and why.
+fn gave_up_clear(reason: Option<&str>) {
+   SAID_DRAWING.store(false, Ordering::Release);
+   crate::backdrop(false, reason);
+}
+
 /// Keeps a locator finishing on another thread from starting a watcher after
 /// unload.
 #[cfg(windows)]
@@ -133,6 +152,7 @@ pub fn start() {
    d3d11::forget_hooks();
    #[cfg(any(windows, target_os = "linux"))]
    audio::forget_hooks();
+   SAID_DRAWING.store(false, Ordering::Release);
    RUNNING.store(true, Ordering::SeqCst);
    let Some(home) = crate::query("home").map(PathBuf::from) else {
       warn!("theme shader: Sunbird gave no home folder, so no theme is read");
@@ -211,6 +231,7 @@ pub fn stop() {
    set(None, 100, None, [0.0, 0.0, 0.0, 1.0], Backdrop::Clear);
    #[cfg(any(windows, target_os = "linux"))]
    crate::keep_frames(false);
+   gave_up_clear(None);
    #[cfg(windows)]
    {
       d3d11::release_after_draws();
@@ -308,6 +329,7 @@ fn turn_off_because(only: Option<u64>, reason: &str) {
    // count on a background behind them.
    if undrawable() {
       ACTIVE.store(false, Ordering::Release);
+      gave_up_clear(Some(reason));
    }
    let claimed = TURNED_OFF.swap(generation, Ordering::AcqRel) != generation;
    drop(shared);

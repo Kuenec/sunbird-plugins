@@ -848,6 +848,7 @@ impl Renderer {
                Ok(true) => {
                   self.misses.remove(&window.id);
                   shown.push(window.id);
+                  crate::background::owns_clear();
                   continue;
                },
                // `nextDrawable` gives nil now and then (it times out after a

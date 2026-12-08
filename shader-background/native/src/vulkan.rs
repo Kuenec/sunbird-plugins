@@ -2359,6 +2359,7 @@ unsafe extern "system" fn begin_render_pass(
       unsafe { next(cmd, begin, contents) };
       return;
    };
+   crate::background::owns_clear();
    // An opaque clear in the theme's base color: all that shows when the
    // shader can't draw, and what it replaces when it can.
    let count = begin_info.clear_count as usize;

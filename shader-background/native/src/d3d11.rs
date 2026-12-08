@@ -595,6 +595,7 @@ unsafe fn clear_armed(orig: ClearFn, cleared: &Cell<bool>, context: Obj, view: O
    // An opaque clear in the theme's base color: all that shows when the
    // shader can't draw, and what it replaces when it can.
    cleared.set(true);
+   crate::background::owns_clear();
    // SAFETY: forwarded from the caller; `job.fallback` outlives the call.
    unsafe { orig(context, view, &raw const job.fallback) };
    let Program::Ready(bytecode) = &job.program else {

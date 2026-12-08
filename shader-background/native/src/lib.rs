@@ -98,6 +98,18 @@ pub struct Api {
    pub present_again: unsafe extern "C" fn(context: usize, pace_with_display: i32),
 }
 
+/// What newer Sunbird builds put after [`Api`], read only once
+/// `query("backdrop")` says it is there.
+#[repr(C)]
+struct ApiWithBackdrop {
+   api:      Api,
+   backdrop: BackdropFn,
+}
+
+/// Sunbird's `Api::backdrop`.
+type BackdropFn =
+   unsafe extern "C" fn(context: usize, drawing: i32, reason: *const u8, len: usize) -> i32;
+
 /// How Sunbird and this library answer: `reply(slot, bytes, len)` copies the
 /// bytes.
 pub type Reply = unsafe extern "C" fn(slot: *mut c_void, bytes: *const u8, len: usize);
@@ -112,6 +124,26 @@ static API: RwLock<Option<Api>> = RwLock::new(None);
 
 fn api() -> Option<Api> {
    *API.read().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sunbird's `backdrop`, when this Sunbird has it.
+static BACKDROP: RwLock<Option<BackdropFn>> = RwLock::new(None);
+
+/// Tells Sunbird whether this library draws behind Discord's window, or why
+/// it stopped, so it shows a shader theme's surfaces opaque while it doesn't.
+#[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+fn backdrop(drawing: bool, reason: Option<&str>) {
+   let (Some(api), Some(backdrop)) = (
+      api(),
+      *BACKDROP.read().unwrap_or_else(PoisonError::into_inner),
+   ) else {
+      return;
+   };
+   let (text, len) = reason.map_or((std::ptr::null(), 0), |reason| {
+      (reason.as_ptr(), reason.len())
+   });
+   // SAFETY: Sunbird reads `len` bytes of `text`, which outlives the call.
+   unsafe { backdrop(api.context, i32::from(drawing), text, len) };
 }
 
 /// Targets this library hooked through Sunbird and hasn't unhooked.
@@ -210,7 +242,6 @@ fn cached<T: serde::Serialize + serde::de::DeserializeOwned>(
 }
 
 /// Takes a reply from Sunbird into the `Option<Vec<u8>>` at `slot`.
-#[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 unsafe extern "C" fn take_reply(slot: *mut c_void, bytes: *const u8, len: usize) {
    if slot.is_null() || bytes.is_null() {
       return;
@@ -225,6 +256,10 @@ unsafe extern "C" fn take_reply(slot: *mut c_void, bytes: *const u8, len: usize)
 /// What Sunbird's `query` answers for `what`.
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn query(what: &str) -> Option<String> {
+   query_any(what)
+}
+
+fn query_any(what: &str) -> Option<String> {
    let api = api()?;
    let mut answer = None::<Vec<u8>>;
    // SAFETY: `what` and `answer` outlive the call, and `take_reply` writes
@@ -400,6 +435,11 @@ unsafe fn with_api(api: *const Api, start: impl FnOnce() -> i32) -> i32 {
    }
    // SAFETY: a version 1 `Api`, copied since it only lives for this call.
    *API.write().unwrap_or_else(PoisonError::into_inner) = Some(unsafe { *api });
+   // Sunbird answers this only when its table goes on with `backdrop`.
+   let backdrop = (query_any("backdrop").as_deref() == Some("1"))
+      // SAFETY: Sunbird said its table ends in `backdrop`, laid out as here.
+      .then(|| unsafe { (*api.cast::<ApiWithBackdrop>()).backdrop });
+   *BACKDROP.write().unwrap_or_else(PoisonError::into_inner) = backdrop;
    start()
 }
 
