@@ -125,7 +125,10 @@ pub fn start() {
    STARTS.fetch_add(1, Ordering::AcqRel);
    *UNDRAWABLE.lock().unwrap_or_else(PoisonError::into_inner) = None;
    TURNED_OFF.store(0, Ordering::Release);
-   // Sunbird took every hook of an earlier start off.
+   // A Sunbird that reloads the plugin without unloading this library left
+   // an earlier start's hooks in, which would refuse the same hooks again.
+   #[cfg(any(windows, target_os = "linux"))]
+   crate::unhook_all();
    #[cfg(windows)]
    d3d11::forget_hooks();
    #[cfg(any(windows, target_os = "linux"))]

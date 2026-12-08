@@ -114,6 +114,27 @@ fn api() -> Option<Api> {
    *API.read().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Targets this library hooked through Sunbird and hasn't unhooked.
+#[cfg(any(windows, target_os = "linux"))]
+static HOOKED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+
+/// Takes off every hook this library put in, so a later start hooks again
+/// instead of being refused as a duplicate. Sunbird builds that unload the
+/// library on reload took them off already, and answer -1 here.
+#[cfg(any(windows, target_os = "linux"))]
+fn unhook_all() {
+   let hooked = std::mem::take(&mut *HOOKED.lock().unwrap_or_else(PoisonError::into_inner));
+   let Some(api) = api() else {
+      return;
+   };
+   for target in hooked {
+      // SAFETY: `target` is one this library hooked under this context; a
+      // thread still inside its detour reads the original from a static
+      // slot, which stays mapped with the library.
+      unsafe { (api.unhook)(api.context, std::ptr::with_exposed_provenance_mut(target)) };
+   }
+}
+
 #[derive(Clone, Copy)]
 enum Level {
    Warn = 1,
@@ -247,6 +268,10 @@ fn hook(
       )
    };
    if status == 0 {
+      HOOKED
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner)
+         .push(target);
       Ok(())
    } else {
       Err(format!("Sunbird refused to hook {target:#x} (see its log)"))
@@ -390,12 +415,16 @@ fn start() -> i32 {
    -1
 }
 
-/// Stops drawing, puts back what drawing changed in Discord and drops the
-/// GPU objects. Sunbird takes the hooks off after this returns.
+/// Stops drawing, puts back what drawing changed in Discord, drops the GPU
+/// objects and takes its hooks off.
 #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[unsafe(no_mangle)]
 pub extern "C" fn sunbird_native_unload() {
-   guard((), background::stop);
+   guard((), || {
+      background::stop();
+      #[cfg(any(windows, target_os = "linux"))]
+      unhook_all();
+   });
 }
 
 /// Hands a gateway event to the shader's inputs: `arg` is the event's name, a

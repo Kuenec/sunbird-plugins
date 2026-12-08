@@ -277,7 +277,7 @@ pub fn finish_install() {
    }
 }
 
-/// Forgets the hooks of an earlier start, which Sunbird took off, so the
+/// Forgets the hooks of an earlier start, which are off by now, so the
 /// next shader reading the sound hooks again.
 pub fn forget_hooks() {
    #[cfg(windows)]

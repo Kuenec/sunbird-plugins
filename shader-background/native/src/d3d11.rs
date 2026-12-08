@@ -325,7 +325,7 @@ fn attach(method: usize, index: usize) -> Result<(), String> {
    Ok(())
 }
 
-/// Forgets the clear hooks of an earlier start, which Sunbird took off. The
+/// Forgets the clear hooks of an earlier start, which are off by now. The
 /// slots keep their entries for a thread still inside an old detour.
 pub fn forget_hooks() {
    CLEAR_HOOKS

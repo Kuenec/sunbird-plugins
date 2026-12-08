@@ -275,7 +275,7 @@ pub fn attached() -> bool {
    HOOKED.iter().all(|hooked| hooked.load(Ordering::Acquire))
 }
 
-/// Forgets the hooks of an earlier start, which Sunbird took off. The slots
+/// Forgets the hooks of an earlier start, which are off by now. The slots
 /// keep their entries for a thread still inside an old detour.
 pub fn forget_hooks() {
    for hooked in &HOOKED {
