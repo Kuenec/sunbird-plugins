@@ -172,6 +172,7 @@ enum Hook {
    Names,
    RemoveDeleted,
    ClearLogs,
+   Fill,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -749,34 +750,36 @@ fn history_text(entry: &Entry, names: &impl markup::Names) -> String {
 
 fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
    let options = Options::load();
-   // Desktop draws the deleted mark on rows Phoenix loaded from its cache,
-   // which never passed through this plugin, so it keeps those without an
-   // author.
-   let desktop = desktop();
-   let history = STATE.with_borrow_mut(|state| {
-      // Mobile shows the saved copy, so an entry without one lets the delete through.
-      let (author, bot, channel, guild) = match state.seen.get(&id) {
-         Some(entry) if desktop || (entry.message.is_some() && entry.author.is_some()) => {
+   let marked = STATE.with_borrow_mut(|state| {
+      let (author, bot, channel, guild, copy) = match state.seen.get(&id) {
+         Some(entry) => {
             (
                entry.author,
                entry.bot,
                channel.or(entry.channel),
                guild.or(entry.guild),
+               entry.message.is_some() && entry.author.is_some(),
             )
          },
-         None if desktop => (None, None, channel, guild),
-         _ => return None,
+         None => (None, None, channel, guild, false),
       };
-      if own(&options, author, state.account) || excluded(&options, author, channel, guild, bot) {
+      // Without a saved copy the author is unknown until `fill_deleted` reads
+      // the message from Phoenix's store, which settles the other filters.
+      let skipped = if copy {
+         own(&options, author, state.account) || excluded(&options, author, channel, guild, bot)
+      } else {
+         excluded(&options, None, channel, guild, None)
+      };
+      if skipped {
          return None;
       }
       let entry = state.slot(id);
       entry.channel = channel;
       entry.guild = guild;
       entry.deleted_at.get_or_insert_with(now);
-      Some(!entry.changes.is_empty())
+      Some((!entry.changes.is_empty(), copy))
    });
-   let Some(history) = history else {
+   let Some((history, copy)) = marked else {
       return false;
    };
    // Invalidation requests a redraw without queuing a synthetic gateway update.
@@ -792,7 +795,156 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
          }
       });
    }
+   if !copy {
+      defer(Hook::Fill.into(), id);
+   }
    true
+}
+
+/// A message as Phoenix keeps it in its store, under `{channel}:{id}` with
+/// both zero-padded to 20 digits on desktop. Phoenix draws rows it loaded from
+/// there without them passing through this plugin. Any key ending in the id
+/// answers when the exact one does not, at the cost of a scan.
+async fn cached(id: u64, channel: Option<u64>) -> Option<Entry> {
+   let mut lookups = Vec::new();
+   if let Some(channel) = channel {
+      lookups.push((
+         "SELECT CAST(v AS TEXT) FROM messages WHERE k = ? LIMIT 1",
+         format!("{channel:020}:{id:020}"),
+      ));
+   }
+   lookups.push((
+      "SELECT CAST(v AS TEXT) FROM messages WHERE k LIKE ? LIMIT 1",
+      format!("%{id:020}"),
+   ));
+   for (query, key) in lookups {
+      let rows = sql(query.to_owned(), vec![key])
+         .await
+         .inspect_err(|err| write(Level::Warn, &format!("reading message {id}: {err:?}")))
+         .ok()?;
+      if let Some(entry) = rows
+         .rows
+         .first()
+         .and_then(|row| cell_text(row.first()))
+         .and_then(|text| entry_from_json(id, &text))
+      {
+         return Some(entry);
+      }
+   }
+   None
+}
+
+/// What [`remember`] keeps of a message, from its JSON.
+fn entry_from_json(id: u64, text: &str) -> Option<Entry> {
+   let copy = sunbird::plugin::json::Value::parse(text)?;
+   if copy.get("id")?.unsigned()? != id {
+      return None;
+   }
+   copy.get("timestamp")?.text()?;
+   let author = copy.get("author")?;
+   let attachments = copy
+      .get("attachments")
+      .map(|attachments| attachments.items())
+      .unwrap_or_default()
+      .iter()
+      .filter_map(|attachment| {
+         Some(AttachmentData {
+            id:       attachment.get("id")?.unsigned()?,
+            filename: attachment
+               .get("filename")
+               .and_then(|name| name.text())
+               .unwrap_or_default(),
+         })
+      })
+      .collect();
+   let unused = UNUSED_FIELDS
+      .iter()
+      .chain(&UNUSED_AUTHOR_FIELDS)
+      .map(|&key| key.to_owned())
+      .collect::<Vec<_>>();
+   let entry = Entry {
+      content: copy
+         .get("content")
+         .and_then(|content| content.text())
+         .unwrap_or_default(),
+      attachments,
+      changes: Vec::new(),
+      deleted_at: None,
+      channel: copy.get("channel_id").and_then(|id| id.unsigned()),
+      guild: copy.get("guild_id").and_then(|id| id.unsigned()),
+      author: Some(author.get("id")?.unsigned()?),
+      bot: Some(
+         author
+            .get("bot")
+            .and_then(|bot| bot.boolean())
+            .unwrap_or(false),
+      ),
+      message: None,
+   };
+   copy.remove_deep(&unused, None);
+   Some(Entry {
+      message: Some(copy.to_text()),
+      ..entry
+   })
+}
+
+/// Gives message `id` the copy Phoenix's store holds when this plugin has
+/// none. Returns whether it has one now.
+async fn fill(id: u64, channel: Option<u64>) -> bool {
+   if STATE.with_borrow(|state| {
+      state
+         .seen
+         .get(&id)
+         .is_some_and(|entry| entry.message.is_some())
+   }) {
+      return true;
+   }
+   let Some(found) = cached(id, channel).await else {
+      return false;
+   };
+   STATE.with_borrow_mut(|state| {
+      let entry = state.slot(id);
+      if entry.message.is_some() {
+         return;
+      }
+      entry.content = found.content;
+      entry.attachments = found.attachments;
+      entry.channel = entry.channel.or(found.channel);
+      entry.guild = entry.guild.or(found.guild);
+      entry.author = found.author;
+      entry.bot = found.bot;
+      entry.message = found.message;
+   });
+   true
+}
+
+/// Reads a message deleted before this plugin saw it from Phoenix's store,
+/// then keeps it or lets the delete through as the ignore settings say.
+async fn fill_deleted(id: u64) {
+   let Some(channel) = STATE.with_borrow(|state| {
+      state
+         .seen
+         .get(&id)
+         .filter(|entry| entry.deleted_at.is_some())
+         .map(|entry| entry.channel)
+   }) else {
+      return;
+   };
+   let filled = fill(id, channel).await;
+   let options = Options::load();
+   let kept = STATE.with_borrow(|state| {
+      state.seen.get(&id).is_some_and(|entry| {
+         entry.deleted_at.is_some() && !excluded_entry(&options, entry, state.account)
+      })
+   });
+   // Desktop still draws the deleted mark on a row it has no copy of, but
+   // under `ignoreSelf` that row may be your own. Phones need the copy.
+   if !kept || (!filled && (!desktop() || options.ignore_self)) {
+      forget(id);
+   } else {
+      redraw(id);
+   }
+   save();
 }
 
 /// Takes back a deleted mark when a delete this client started did not reach
@@ -1048,7 +1200,7 @@ struct MessageLogger;
 #[sunbird_sdk::plugin(
    grants: [rewrite, discord_write],
    description: "Keeps deleted messages and edit history",
-   version: "0.4.14",
+   version: "0.4.15",
    author: "amaanq",
    tags: Hook,
    settings: Options,
@@ -1457,18 +1609,27 @@ impl Plugin for MessageLogger {
                }
                return None;
             }
-            let message = STATE.with_borrow(|state| state.seen.get(&message_id).cloned())?;
-            if message.channel != Some(channel_id) || message.message.is_none() {
-               return None;
-            }
-            // The optimistic delete hook already kept the row in place and
-            // marked it red, so putting it back would move it to the bottom.
+            // A host that asks the `MESSAGE_DELETE` hooks before Phoenix
+            // reads this answer already marked the message, and keeps its row
+            // in place, so putting it back would move it to the bottom.
             let kept = STATE.with_borrow(|state| {
                state
                   .seen
                   .get(&message_id)
                   .is_some_and(|entry| entry.deleted_at.is_some())
             });
+            // Phoenix has not read this answer yet, so its store still holds
+            // a message it drew from there.
+            if !fill(message_id, Some(channel_id)).await {
+               if kept {
+                  fill_deleted(message_id).await;
+               }
+               return None;
+            }
+            let message = STATE.with_borrow(|state| state.seen.get(&message_id).cloned())?;
+            if message.channel != Some(channel_id) {
+               return None;
+            }
             let guild = if message.guild.is_none() && !options.ignore_guilds.trim().is_empty() {
                let account = STATE.with_borrow(|state| state.account);
                let guild = channel_guild(channel_id).await?;
@@ -1481,6 +1642,10 @@ impl Plugin for MessageLogger {
                message.guild
             };
             if !Options::load().keep_deleted || !mark_deleted(message_id, Some(channel_id), guild) {
+               // The host kept a row the settings now say goes.
+               if kept {
+                  remove(message_id);
+               }
                return None;
             }
             save();
@@ -1499,6 +1664,10 @@ impl Plugin for MessageLogger {
    async fn deferred(tag: Hook, id: u64) {
       if tag == Hook::Names {
          resolve_names(id).await;
+         return;
+      }
+      if tag == Hook::Fill {
+         fill_deleted(id).await;
          return;
       }
       if !matches!(tag, Hook::Restore) {
