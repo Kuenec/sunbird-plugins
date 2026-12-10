@@ -250,7 +250,187 @@ fn within(number: f64, min: Option<f64>, max: Option<f64>) -> f64 {
    max.map_or(number, |max| number.min(max))
 }
 
-/// A WGSL name that can't clash with what the prelude declares.
+/// WGSL's keywords and reserved words, sorted. naga refuses each as any
+/// name, a struct member's too, so a param named one would break the whole
+/// shader. From WGSL's keyword summary (2025-08-09 draft), as naga 30 lists
+/// it.
+const WGSL_RESERVED: [&str; 172] = [
+   "NULL",
+   "Self",
+   "abstract",
+   "active",
+   "alias",
+   "alignas",
+   "alignof",
+   "as",
+   "asm",
+   "asm_fragment",
+   "async",
+   "attribute",
+   "auto",
+   "await",
+   "become",
+   "break",
+   "case",
+   "cast",
+   "catch",
+   "class",
+   "co_await",
+   "co_return",
+   "co_yield",
+   "coherent",
+   "column_major",
+   "common",
+   "compile",
+   "compile_fragment",
+   "concept",
+   "const",
+   "const_assert",
+   "const_cast",
+   "consteval",
+   "constexpr",
+   "constinit",
+   "continue",
+   "continuing",
+   "crate",
+   "debugger",
+   "decltype",
+   "default",
+   "delete",
+   "demote",
+   "demote_to_helper",
+   "diagnostic",
+   "discard",
+   "do",
+   "dynamic_cast",
+   "else",
+   "enable",
+   "enum",
+   "explicit",
+   "export",
+   "extends",
+   "extern",
+   "external",
+   "fallthrough",
+   "false",
+   "filter",
+   "final",
+   "finally",
+   "fn",
+   "for",
+   "friend",
+   "from",
+   "fxgroup",
+   "get",
+   "goto",
+   "groupshared",
+   "highp",
+   "if",
+   "impl",
+   "implements",
+   "import",
+   "inline",
+   "instanceof",
+   "interface",
+   "layout",
+   "let",
+   "loop",
+   "lowp",
+   "macro",
+   "macro_rules",
+   "match",
+   "mediump",
+   "meta",
+   "mod",
+   "module",
+   "move",
+   "mut",
+   "mutable",
+   "namespace",
+   "new",
+   "nil",
+   "noexcept",
+   "noinline",
+   "nointerpolation",
+   "non_coherent",
+   "noncoherent",
+   "noperspective",
+   "null",
+   "nullptr",
+   "of",
+   "operator",
+   "override",
+   "package",
+   "packoffset",
+   "partition",
+   "pass",
+   "patch",
+   "pixelfragment",
+   "precise",
+   "precision",
+   "premerge",
+   "priv",
+   "protected",
+   "pub",
+   "public",
+   "readonly",
+   "ref",
+   "regardless",
+   "register",
+   "reinterpret_cast",
+   "require",
+   "requires",
+   "resource",
+   "restrict",
+   "return",
+   "self",
+   "set",
+   "shared",
+   "sizeof",
+   "smooth",
+   "snorm",
+   "static",
+   "static_assert",
+   "static_cast",
+   "std",
+   "struct",
+   "subroutine",
+   "super",
+   "switch",
+   "target",
+   "template",
+   "this",
+   "thread_local",
+   "throw",
+   "trait",
+   "true",
+   "try",
+   "type",
+   "typedef",
+   "typeid",
+   "typename",
+   "typeof",
+   "union",
+   "unless",
+   "unorm",
+   "unsafe",
+   "unsized",
+   "use",
+   "using",
+   "var",
+   "varying",
+   "virtual",
+   "volatile",
+   "wgsl",
+   "where",
+   "while",
+   "with",
+   "writeonly",
+   "yield",
+];
+
+/// A WGSL name, not a keyword, that can't clash with what the prelude
+/// declares.
 fn identifier(name: &str) -> bool {
    let mut chars = name.chars();
    name.len() <= MAX_NAME
@@ -259,6 +439,7 @@ fn identifier(name: &str) -> bool {
          .next()
          .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
       && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+      && WGSL_RESERVED.binary_search(&name).is_err()
       && name != "_"
 }
 
@@ -459,6 +640,24 @@ mod tests {
       assert_eq!(mood.kind, Kind::Select {
          options: vec!["calm".to_owned(), "wild".to_owned()],
       });
+   }
+
+   #[test]
+   fn refuses_wgsl_keywords_as_names() {
+      assert!(WGSL_RESERVED.is_sorted(), "binary_search needs it sorted");
+      let mut naga = naga::keywords::wgsl::RESERVED.to_vec();
+      naga.sort_unstable();
+      assert_eq!(WGSL_RESERVED.as_slice(), naga, "naga's list");
+      for name in [
+         "active", "const", "default", "filter", "if", "loop", "NULL", "self", "Self", "switch",
+         "target", "type",
+      ] {
+         assert!(
+            parse(&format!("{name} number 1")).is_none(),
+            "{name} should be refused"
+         );
+      }
+      assert!(parse("filters number 1").is_some());
    }
 
    #[test]
