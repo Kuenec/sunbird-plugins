@@ -537,12 +537,19 @@ fn load_pictures(image: Option<&str>, images: &[(String, String)]) -> (Picture, 
          warn!("theme shader: the shader reads sunbird_image but the theme has no @image");
          return (Picture::missing(), Vec::new());
       };
-      return (load_picture("", image), Vec::new());
+      return (load_picture("", image, picture::share(1)), Vec::new());
    }
    let names = std::iter::once("").chain(images.iter().map(|(name, _)| name.as_str()));
+   // Each shrinks as it loads, so only what the packed picture can hold of
+   // it stays in memory.
+   let share = picture::share(images.len() + usize::from(image.is_some()));
    let pictures =
-      std::iter::once(image.map_or_else(Picture::missing, |image| load_picture("", image)))
-         .chain(images.iter().map(|(name, image)| load_picture(name, image)))
+      std::iter::once(image.map_or_else(Picture::missing, |image| load_picture("", image, share)))
+         .chain(
+            images
+               .iter()
+               .map(|(name, image)| load_picture(name, image, share)),
+         )
          .collect();
    let (picture, rects) = picture::pack(pictures);
    info!(
@@ -564,14 +571,15 @@ fn load_pictures(image: Option<&str>, images: &[(String, String)]) -> (Picture, 
 }
 
 /// The picture `image` names, for the `@image` tag `name` names (empty for
-/// the unnamed one), or one black pixel when it can't be read.
-fn load_picture(name: &str, image: &str) -> Picture {
+/// the unnamed one), shrunk to at most `pixels`, or one black pixel when it
+/// can't be read.
+fn load_picture(name: &str, image: &str, pixels: u64) -> Picture {
    let dir = THEMES
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clone()
       .unwrap_or_default();
-   match picture::load(image, &dir) {
+   match picture::load(image, &dir, pixels) {
       Ok(picture) => {
          info!(
             "theme shader: read a {}x{} picture",

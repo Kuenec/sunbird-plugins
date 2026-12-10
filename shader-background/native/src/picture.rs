@@ -61,13 +61,23 @@ impl Picture {
 }
 
 /// Loads what `image` names: a `data:` URL, or a file in `dir` that doesn't
-/// lead out of it.
-pub fn load(image: &str, dir: &Path) -> Result<Picture, String> {
+/// lead out of it, shrunk to at most `pixels` pixels as soon as it is
+/// decoded.
+pub fn load(image: &str, dir: &Path, pixels: u64) -> Result<Picture, String> {
    let bytes = match image.strip_prefix("data:") {
       Some(url) => from_data_url(url)?,
       None => read_contained(dir, image)?,
    };
-   decode(&bytes).map(shrink)
+   decode(&bytes).map(|picture| shrink(picture, pixels))
+}
+
+/// The pixels each of `count` pictures packed together keeps: one
+/// [`MAX_SIDE`] square shared out evenly. Kept at [`MAX_SIDE`] each, 9
+/// pictures would hold 576 MB until [`pack`].
+#[must_use]
+pub fn share(count: usize) -> u64 {
+   let count = u64::try_from(count.max(1)).unwrap_or(u64::MAX);
+   (u64::from(MAX_SIDE) * u64::from(MAX_SIDE) / count).max(1)
 }
 
 fn from_data_url(url: &str) -> Result<Vec<u8>, String> {
@@ -300,14 +310,23 @@ fn shrunk_size(picture: &Picture, factor: u32) -> (u32, u32) {
    )
 }
 
-/// Shrinks `picture` by a whole factor until its longest side fits
-/// [`MAX_SIDE`].
-fn shrink(picture: Picture) -> Picture {
+/// Shrinks `picture` by the smallest whole factor that fits its longest side
+/// in [`MAX_SIDE`] and it in `pixels`.
+fn shrink(picture: Picture, pixels: u64) -> Picture {
    let longest = picture.width.max(picture.height);
-   if longest <= MAX_SIDE {
+   let mut factor = longest.div_ceil(MAX_SIDE).max(1);
+   // At `longest` it is one pixel, so this ends.
+   loop {
+      let (width, height) = shrunk_size(&picture, factor);
+      if u64::from(width) * u64::from(height) <= pixels || factor >= longest {
+         break;
+      }
+      factor += 1;
+   }
+   if factor == 1 {
       return picture;
    }
-   shrink_by(&picture, longest.div_ceil(MAX_SIDE))
+   shrink_by(&picture, factor)
 }
 
 /// Shrinks `picture` `factor` times, each pixel the mean of the block it
@@ -371,9 +390,9 @@ mod tests {
          "data:image/png;base64,{}",
          base64::engine::general_purpose::STANDARD.encode(png(2, 2))
       );
-      let picture = load(&url, Path::new(".")).expect("loads");
+      let picture = load(&url, Path::new("."), share(1)).expect("loads");
       assert_eq!((picture.width, picture.height), (2, 2));
-      assert!(load("data:image/png,raw", Path::new(".")).is_err());
+      assert!(load("data:image/png,raw", Path::new("."), share(1)).is_err());
    }
 
    #[test]
@@ -384,12 +403,12 @@ mod tests {
       fs::write(dir.join("in.png"), png(2, 1)).expect("write");
       fs::write(dir.join("pics").join("in.png"), png(2, 1)).expect("write");
       fs::write(root.join("out.png"), png(2, 1)).expect("write");
-      assert!(load("in.png", &dir).is_ok());
-      assert!(load("pics/in.png", &dir).is_ok());
-      assert!(load("../out.png", &dir).is_err());
-      assert!(load("pics/../in.png", &dir).is_err());
-      assert!(load(&root.join("out.png").to_string_lossy(), &dir).is_err());
-      assert!(load("nope.png", &dir).is_err());
+      assert!(load("in.png", &dir, share(1)).is_ok());
+      assert!(load("pics/in.png", &dir, share(1)).is_ok());
+      assert!(load("../out.png", &dir, share(1)).is_err());
+      assert!(load("pics/../in.png", &dir, share(1)).is_err());
+      assert!(load(&root.join("out.png").to_string_lossy(), &dir, share(1)).is_err());
+      assert!(load("nope.png", &dir, share(1)).is_err());
       for name in [
          r"\\host\share\a.png",
          "//host/share/a.png",
@@ -414,7 +433,7 @@ mod tests {
          height: 2,
          rgba:   vec![200; (MAX_SIDE as usize * 2 + 1) * 2 * 4],
       };
-      let small = shrink(picture);
+      let small = shrink(picture, share(1));
       assert_eq!((small.width, small.height), (2731, 1));
       assert_eq!(small.rgba.len(), 2731 * 4);
       assert!(small.rgba.iter().all(|&sample| sample == 200));
@@ -427,6 +446,18 @@ mod tests {
          height,
          rgba: color.repeat(width as usize * height as usize),
       }
+   }
+
+   #[test]
+   fn pictures_loaded_together_share_one_square() {
+      for count in 1..=9 {
+         assert!(share(count) * count as u64 <= u64::from(MAX_SIDE).pow(2));
+      }
+      // 2048x1024 is over a ninth of the square, 1365x682 under it.
+      let small = shrink(plain(MAX_SIDE, MAX_SIDE / 2, [7; 4]), share(9));
+      assert_eq!((small.width, small.height), (1365, 682));
+      let alone = shrink(plain(MAX_SIDE, MAX_SIDE / 2, [7; 4]), share(1));
+      assert_eq!((alone.width, alone.height), (MAX_SIDE, MAX_SIDE / 2));
    }
 
    #[test]
