@@ -499,37 +499,3 @@ pub unsafe extern "C" fn sunbird_shader_event(
    #[cfg(not(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
    let _ = bytes;
 }
-
-/// Takes what the user picked for the active theme's `@param` tags, as JSON
-/// `{"theme": file, "values": {name: value}}` (nothing keeps them), and
-/// answers the active theme's file and parameters as JSON, which the plugin
-/// builds its settings page from.
-///
-/// # Safety
-///
-/// `arg` is null or points to `len` readable bytes, and `reply` copies the
-/// bytes it is given into `slot`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sunbird_shader_params(
-   arg: *const u8,
-   len: usize,
-   reply: Reply,
-   slot: *mut c_void,
-) {
-   let picked = if arg.is_null() {
-      &[][..]
-   } else {
-      // SAFETY: Sunbird passes `len` readable bytes that outlive the call.
-      unsafe { std::slice::from_raw_parts(arg, len) }
-   };
-   #[cfg(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
-   {
-      let answer = guard(String::new(), || {
-         params::exchange(std::str::from_utf8(picked).unwrap_or_default())
-      });
-      // SAFETY: `reply` copies `answer`, which outlives the call.
-      unsafe { reply(slot, answer.as_ptr(), answer.len()) };
-   }
-   #[cfg(not(any(windows, target_os = "linux", all(target_os = "macos", target_arch = "aarch64"))))]
-   let _ = (picked, reply, slot);
-}

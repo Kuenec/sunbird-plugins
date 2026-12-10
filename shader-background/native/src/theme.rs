@@ -1,11 +1,14 @@
 //! Follows the theme Sunbird applies, which it doesn't hand to native
 //! libraries: about twice a second this reads `<home>/themes.json`
-//! (`{"active": "<file>", "quick_css": "<css>"}`), and the active file in
-//! `<home>/themes` again whenever its size or time changes. Quick CSS goes
-//! over the file, as Sunbird applies it. A theme a plugin applies without
+//! (`{"active": "<file>", "quick_css": "<css>", "settings": {"<file>":
+//! {"<param>": <value>}}}`), and the active file in `<home>/themes` again
+//! whenever its size or time changes. Quick CSS goes over the file, as
+//! Sunbird applies it, and `settings` holds what its Themes tab saved for
+//! each theme's `@param` tags. A theme a plugin applies without
 //! saving it (`phoenix.themes.setCss`) isn't seen.
 
 use std::{
+   collections::BTreeMap,
    fs,
    path::{
       Path,
@@ -49,6 +52,8 @@ struct Config {
    active:    Option<String>,
    #[serde(default)]
    quick_css: String,
+   #[serde(default)]
+   settings:  BTreeMap<String, BTreeMap<String, serde_json::Value>>,
 }
 
 /// The watcher thread, stopped by dropping its sender.
@@ -57,8 +62,9 @@ static WATCHER: Mutex<Option<(Sender<()>, JoinHandle<()>)>> = Mutex::new(None);
 /// What the last look saw, so an unchanged theme isn't read again.
 #[derive(PartialEq, Eq)]
 struct Seen {
-   config: Option<Vec<u8>>,
-   file:   Option<(u64, SystemTime)>,
+   active:    Option<String>,
+   quick_css: String,
+   file:      Option<(u64, SystemTime)>,
 }
 
 /// Starts following the theme in Sunbird's `home`.
@@ -101,11 +107,19 @@ pub fn themes_dir(home: &Path) -> PathBuf {
 }
 
 fn look(home: &Path, seen: &mut Option<Seen>) {
-   let config_bytes = fs::read(home.join("themes.json")).ok();
-   let config = config_bytes
-      .as_deref()
-      .and_then(|bytes| serde_json::from_slice::<Config>(bytes).ok())
+   let mut config = fs::read(home.join("themes.json"))
+      .ok()
+      .and_then(|bytes| serde_json::from_slice::<Config>(&bytes).ok())
       .unwrap_or_default();
+   // Settings are saved per theme file, so a shader set by quick CSS alone
+   // keeps its defaults.
+   params::set_values(
+      config
+         .active
+         .as_ref()
+         .and_then(|file| config.settings.remove(file))
+         .unwrap_or_default(),
+   );
    let dir = themes_dir(home);
    let file = config
       .active
@@ -117,8 +131,9 @@ fn look(home: &Path, seen: &mut Option<Seen>) {
       .and_then(|path| fs::metadata(path).ok())
       .and_then(|meta| Some((meta.len(), meta.modified().ok()?)));
    let now = Seen {
-      config: config_bytes,
-      file:   stamp,
+      active:    config.active.clone(),
+      quick_css: config.quick_css.clone(),
+      file:      stamp,
    };
    if seen.as_ref() == Some(&now) {
       return;
@@ -141,15 +156,11 @@ fn look(home: &Path, seen: &mut Option<Seen>) {
    if let Some(shader) = theme.shader.as_mut() {
       shader.params = params::types(&theme.params);
    }
-   // Settings are kept per theme file, so a shader set by quick CSS alone
-   // gets a name of its own.
-   params::set_theme(
-      theme
-         .shader
-         .is_some()
-         .then(|| config.active.as_deref().unwrap_or("quick-css")),
-      &theme.params,
-   );
+   params::set_params(if theme.shader.is_some() {
+      &theme.params
+   } else {
+      &[]
+   });
    background::set(
       theme.shader.as_ref(),
       theme.resolution.unwrap_or(100),

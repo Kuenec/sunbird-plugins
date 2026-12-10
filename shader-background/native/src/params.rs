@@ -1,5 +1,5 @@
-//! Settings a theme gives its shader with `@param` header tags, and what the
-//! user picked for them in the plugin's settings.
+//! Settings a theme gives its shader with `@param` header tags, and what
+//! Sunbird's Themes tab saved for them in `themes.json`.
 //!
 //! ```text
 //! @param speed number 1 0.25..4 Speed
@@ -343,15 +343,12 @@ pub fn types(params: &[Param]) -> Vec<(String, Ty)> {
 /// The active theme's parameters and the values picked for them.
 #[derive(Default)]
 struct State {
-   /// The active theme's file, while it has a shader.
-   theme:  Option<String>,
    params: Vec<Param>,
    values: BTreeMap<String, serde_json::Value>,
    block:  Block,
 }
 
 static STATE: RwLock<State> = RwLock::new(State {
-   theme:  None,
    params: Vec::new(),
    values: BTreeMap::new(),
    block:  [[0.0; 4]; 16],
@@ -363,49 +360,23 @@ pub fn block() -> Block {
    STATE.read().unwrap_or_else(PoisonError::into_inner).block
 }
 
-/// Follows the active theme: `theme` is its file while it has a shader.
-/// Values picked for another theme are dropped.
-pub fn set_theme(theme: Option<&str>, params: &[Param]) {
+/// Follows the active theme's parameters, empty while it has no shader.
+pub fn set_params(params: &[Param]) {
    let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
-   if state.theme.as_deref() != theme {
-      state.values.clear();
-   }
-   state.theme = theme.map(str::to_owned);
-   state.params = params.to_vec();
-   state.block = pack(&state.params, &state.values);
-}
-
-/// What the plugin's settings page is built from.
-#[derive(Serialize)]
-struct Described<'a> {
-   theme:  Option<&'a str>,
-   params: &'a [Param],
-}
-
-/// What the plugin sends: the values picked for the parameters of `theme`.
-#[derive(Deserialize)]
-struct Picked {
-   theme:  String,
-   values: BTreeMap<String, serde_json::Value>,
-}
-
-/// Takes the values in `picked` (JSON from the plugin, empty to keep the
-/// current ones) when they are for the active theme, then answers the active
-/// theme and its parameters as JSON.
-#[must_use]
-pub fn exchange(picked: &str) -> String {
-   let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
-   if let Ok(picked) = serde_json::from_str::<Picked>(picked)
-      && state.theme.as_deref() == Some(picked.theme.as_str())
-   {
-      state.values = picked.values;
+   if state.params != params {
+      state.params = params.to_vec();
       state.block = pack(&state.params, &state.values);
    }
-   let described = Described {
-      theme:  state.theme.as_deref(),
-      params: &state.params,
-   };
-   serde_json::to_string(&described).unwrap_or_default()
+}
+
+/// Takes what Sunbird's Themes tab saved for the active theme's parameters,
+/// by name. A parameter without a value that fits shows its default.
+pub fn set_values(values: BTreeMap<String, serde_json::Value>) {
+   let mut state = STATE.write().unwrap_or_else(PoisonError::into_inner);
+   if state.values != values {
+      state.values = values;
+      state.block = pack(&state.params, &state.values);
+   }
 }
 
 /// `params` laid out as the shader reads them, each from `values` when it
