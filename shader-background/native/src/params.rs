@@ -449,12 +449,15 @@ fn finite(word: &str) -> Option<f64> {
 
 /// `#rgb` or `#rrggbb`.
 fn parse_hex(word: &str) -> Option<[u8; 3]> {
-   let hex = word.strip_prefix('#')?;
+   let hex = word.trim().strip_prefix('#')?;
    let digits: String = match hex.len() {
       3 => hex.chars().flat_map(|c| [c, c]).collect(),
       6 => hex.to_owned(),
       _ => return None,
    };
+   if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+      return None;
+   }
    let [_, r, g, b] = u32::from_str_radix(&digits, 16).ok()?.to_be_bytes();
    Some([r, g, b])
 }
@@ -573,7 +576,9 @@ fn pack(params: &[Param], values: &BTreeMap<String, serde_json::Value>) -> Block
                .and_then(serde_json::Value::as_f64)
                .filter(|number| number.is_finite())
                .unwrap_or(*default);
-            let number = within(number, *min, *max);
+            // Past f32's range, `as` would give the shader infinity.
+            let limit = f64::from(f32::MAX);
+            let number = within(number, *min, *max).clamp(-limit, limit);
             #[expect(clippy::cast_possible_truncation, reason = "shaders read f32")]
             let number = number as f32;
             floats[slot] = number;
@@ -581,7 +586,7 @@ fn pack(params: &[Param], values: &BTreeMap<String, serde_json::Value>) -> Block
          Kind::Color { default } => {
             let color = value
                .and_then(serde_json::Value::as_str)
-               .and_then(|text| parse_hex(text.trim()))
+               .and_then(parse_hex)
                .unwrap_or(*default);
             for (channel, byte) in color.into_iter().enumerate() {
                floats[slot + channel] = f32::from(byte) / 255.0;
@@ -673,6 +678,8 @@ mod tests {
          "speed slider 1",
          "glow color red",
          "glow color #12345",
+         "glow color #+12345",
+         "glow color #-1-1-1",
          "trails switch maybe",
          "mood select |",
       ] {
@@ -732,6 +739,15 @@ mod tests {
       // The switch kept its default, after the color's 12 bytes.
       assert_eq!(block[1][3], 1.0);
       assert_eq!(block[2][0].to_bits(), 1);
+   }
+
+   #[test]
+   fn numbers_past_f32_stay_finite() {
+      let all = params(&["far number 1e300", "near number 1"]);
+      let values: BTreeMap<String, serde_json::Value> =
+         serde_json::from_str(r#"{"near": -1e300}"#).expect("json");
+      let block = pack(&all, &values);
+      assert_eq!(block[0][..2], [f32::MAX, -f32::MAX]);
    }
 
    #[test]
