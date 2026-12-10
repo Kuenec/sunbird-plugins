@@ -71,6 +71,8 @@ use crate::{
    picture::Picture,
    shader::{
       Bytecode,
+      PUSH_BYTES,
+      SPIRV_PARAM_SET,
       Uniforms,
       buffer_blank,
       buffer_size,
@@ -112,6 +114,7 @@ mod ty {
    pub const RENDER_PASS_CREATE_INFO: u32 = 38;
    pub const RENDER_PASS_BEGIN_INFO: u32 = 43;
    pub const IMAGE_MEMORY_BARRIER: u32 = 45;
+   pub const MEMORY_BARRIER: u32 = 46;
    pub const LOADER_INSTANCE_CREATE_INFO: u32 = 47;
    pub const LOADER_DEVICE_CREATE_INFO: u32 = 48;
    pub const RENDER_PASS_ATTACHMENT_BEGIN_INFO: u32 = 1_000_108_003;
@@ -152,11 +155,15 @@ const MEMORY_PROPERTY_DEVICE_LOCAL: u32 = 0x1;
 const MEMORY_PROPERTY_HOST_VISIBLE: u32 = 0x2;
 const MEMORY_PROPERTY_HOST_COHERENT: u32 = 0x4;
 const BUFFER_USAGE_TRANSFER_SRC: u32 = 0x1;
+const BUFFER_USAGE_TRANSFER_DST: u32 = 0x2;
+const BUFFER_USAGE_UNIFORM: u32 = 0x10;
 const DESCRIPTOR_TYPE_SAMPLED_IMAGE: u32 = 2;
+const DESCRIPTOR_TYPE_UNIFORM_BUFFER: u32 = 6;
 const STAGE_TOP_OF_PIPE: u32 = 0x1;
 const STAGE_FRAGMENT_SHADER: u32 = 0x80;
 const STAGE_COLOR_ATTACHMENT_OUTPUT: u32 = 0x400;
 const STAGE_TRANSFER: u32 = 0x1000;
+const ACCESS_UNIFORM_READ: u32 = 0x8;
 const ACCESS_SHADER_READ: u32 = 0x20;
 const ACCESS_COLOR_ATTACHMENT_READ: u32 = 0x80;
 const ACCESS_COLOR_ATTACHMENT_WRITE: u32 = 0x100;
@@ -172,6 +179,12 @@ const STATE_SHAPE: WindowPass = WindowPass {
    samples: 1,
    format:  FORMAT_R16G16B16A16_SFLOAT,
    load_op: ATTACHMENT_LOAD_OP_CLEAR,
+};
+/// The bytes of [`Uniforms`] a draw pushes, within the 128 every device
+/// takes.
+const PUSH_SIZE: u32 = {
+   assert!(PUSH_BYTES <= 128);
+   PUSH_BYTES as u32
 };
 /// Window draws between retiring a pipeline and destroying it, far more than
 /// the frames wgpu keeps in flight.
@@ -241,6 +254,7 @@ type MapMemoryFn = unsafe extern "system" fn(Handle, u64, u64, u64, u32, *mut *m
 type UnmapMemoryFn = unsafe extern "system" fn(Handle, u64);
 type CopyBufferToImageFn =
    unsafe extern "system" fn(Handle, u64, u64, u32, u32, *const BufferImageCopy);
+type UpdateBufferFn = unsafe extern "system" fn(Handle, u64, u64, u64, *const c_void);
 
 /// The `sType` and `pNext` every chained Vulkan struct starts with.
 #[repr(C)]
@@ -569,6 +583,14 @@ struct ImageInfo {
    layout:  u32,
 }
 
+/// `VkDescriptorBufferInfo`.
+#[repr(C)]
+struct BufferInfo {
+   buffer: u64,
+   offset: u64,
+   range:  u64,
+}
+
 /// `VkWriteDescriptorSet`.
 #[repr(C)]
 struct WriteSet {
@@ -580,8 +602,17 @@ struct WriteSet {
    count:       u32,
    kind:        u32,
    images:      *const ImageInfo,
-   buffers:     *const c_void,
+   buffers:     *const BufferInfo,
    texel_views: *const u64,
+}
+
+/// `VkMemoryBarrier`.
+#[repr(C)]
+struct MemoryBarrier {
+   s_type:     u32,
+   next:       *const c_void,
+   src_access: u32,
+   dst_access: u32,
 }
 
 #[repr(C)]
@@ -864,6 +895,7 @@ struct Next {
    map_memory:              Option<MapMemoryFn>,
    unmap_memory:            Option<UnmapMemoryFn>,
    copy_buffer_to_image:    Option<CopyBufferToImageFn>,
+   update_buffer:           Option<UpdateBufferFn>,
 }
 
 impl Next {
@@ -921,6 +953,7 @@ impl Next {
             map_memory:              proc(gdpa, device, c"vkMapMemory"),
             unmap_memory:            proc(gdpa, device, c"vkUnmapMemory"),
             copy_buffer_to_image:    proc(gdpa, device, c"vkCmdCopyBufferToImage"),
+            update_buffer:           proc(gdpa, device, c"vkCmdUpdateBuffer"),
          }
       }
    }
@@ -1103,6 +1136,43 @@ impl Shown {
    }
 }
 
+/// The uniform buffer shaders read `sunbird.param` from, at binding 0 of
+/// [`SPIRV_PARAM_SET`], and the set reading it. A handle is 0 until made.
+#[derive(Clone, Copy, Default)]
+struct Params {
+   set_layout: u64,
+   pool:       u64,
+   set:        u64,
+   buffer:     u64,
+   memory:     u64,
+}
+
+impl Params {
+   /// Destroys what was made of it.
+   ///
+   /// # Safety
+   ///
+   /// `device` made it with `next`, and nothing draws with it anymore.
+   unsafe fn destroy(&self, device: Handle, next: &Next) {
+      let made = [
+         (next.destroy_pool, self.pool),
+         (next.destroy_set_layout, self.set_layout),
+         (next.destroy_buffer, self.buffer),
+         (next.free_memory, self.memory),
+      ];
+      // SAFETY: forwarded from the caller. Freeing the pool frees its set.
+      unsafe {
+         for (destroy, handle) in made {
+            if handle != 0
+               && let Some(destroy) = destroy
+            {
+               destroy(device, handle, std::ptr::null());
+            }
+         }
+      }
+   }
+}
+
 struct Instance {
    key:     usize,
    handle:  usize,
@@ -1128,6 +1198,8 @@ struct Device {
    layout:       u64,
    /// Its descriptor set layout, which holds the buffer `state` draws.
    set_layout:   u64,
+   /// Where shaders read `sunbird.param` from, made with the layouts.
+   params:       Params,
    /// The render pass `state` draws in, 0 until one draws.
    state_pass:   u64,
    /// The memory types of device-local heaps, as a bitmask.
@@ -1729,6 +1801,7 @@ unsafe extern "system" fn create_device(
       framebuffers: Vec::new(),
       layout: 0,
       set_layout: 0,
+      params: Params::default(),
       state_pass: 0,
       local_memory,
       host_memory,
@@ -1815,6 +1888,8 @@ unsafe extern "system" fn destroy_device(device: Handle, allocator: *const c_voi
       // SAFETY: as above.
       unsafe { picture.destroy(device, &next) };
    }
+   // SAFETY: as above.
+   unsafe { known.params.destroy(device, &next) };
    let made = [
       (next.destroy_pipeline_layout, known.layout),
       (next.destroy_set_layout, known.set_layout),
@@ -2455,7 +2530,7 @@ unsafe fn begin_with_background(
    .unwrap_or_else(panicked);
    // SAFETY: forwarded from the caller.
    unsafe { next(cmd, begin, contents) };
-   let drawn = read.and_then(|read| {
+   let drawn = read.and_then(|sets| {
       std::panic::catch_unwind(AssertUnwindSafe(|| {
          // SAFETY: `cmd` is recording the window pass it just began.
          unsafe {
@@ -2463,7 +2538,7 @@ unsafe fn begin_with_background(
                cmd,
                pass,
                begin.render_pass,
-               read,
+               sets,
                &uniforms,
                job.generation,
                bytecode,
@@ -2505,8 +2580,42 @@ fn window_uniforms(area: Rect, surface: u64, job: &Job) -> Uniforms {
    }
 }
 
-/// Draws the background into the pass `cmd` just began, reading the buffer
-/// through the descriptor set `read` when the shader has a `state` pass.
+/// The descriptor sets a draw binds, when its shader reads them.
+#[derive(Clone, Copy)]
+struct Sets {
+   /// Set 0: the buffer `state` draws and the picture.
+   read:   Option<u64>,
+   /// [`SPIRV_PARAM_SET`]: `sunbird.param`.
+   params: Option<u64>,
+}
+
+/// Binds `sets` for draws with `layout` through `bind`.
+///
+/// # Safety
+///
+/// `cmd` is a live command buffer and `sets` and `layout` its device's own.
+unsafe fn bind_sets(cmd: Handle, bind: BindSetsFn, layout: u64, sets: Sets) {
+   for (index, set) in [(0, sets.read), (SPIRV_PARAM_SET, sets.params)] {
+      if let Some(set) = set {
+         // SAFETY: forwarded from the caller; `set` outlives the call.
+         unsafe {
+            bind(
+               cmd,
+               PIPELINE_BIND_POINT_GRAPHICS,
+               layout,
+               index,
+               1,
+               &raw const set,
+               0,
+               std::ptr::null(),
+            );
+         }
+      }
+   }
+}
+
+/// Draws the background into the pass `cmd` just began, reading the buffer,
+/// the picture and the params through `sets`.
 ///
 /// # Safety
 ///
@@ -2515,7 +2624,7 @@ unsafe fn draw(
    cmd: Handle,
    pass: WindowPass,
    render_pass: u64,
-   read: Option<u64>,
+   sets: Sets,
    uniforms: &Uniforms,
    generation: u64,
    bytecode: &Bytecode,
@@ -2527,29 +2636,20 @@ unsafe fn draw(
    else {
       return Err("the driver has no vkCmdDraw".to_owned());
    };
-   let size = u32::try_from(size_of::<Uniforms>()).unwrap_or(0);
    // SAFETY: `cmd` is recording a pass the pipeline was built for, and the
-   // uniforms and set outlive the calls that read them.
+   // uniforms and sets outlive the calls that read them. `sunbird` starts
+   // the uniforms, `PUSH_SIZE` bytes of it before the params.
    unsafe {
       bind(cmd, PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-      if let (Some(set), Some(bind_sets)) = (read, next.bind_sets) {
-         bind_sets(
-            cmd,
-            PIPELINE_BIND_POINT_GRAPHICS,
-            layout,
-            0,
-            1,
-            &raw const set,
-            0,
-            std::ptr::null(),
-         );
+      if let Some(bind) = next.bind_sets {
+         bind_sets(cmd, bind, layout, sets);
       }
       push(
          cmd,
          layout,
          SHADER_STAGE_VERTEX | SHADER_STAGE_FRAGMENT,
          0,
-         size,
+         PUSH_SIZE,
          std::ptr::from_ref(uniforms).cast(),
       );
       draw(cmd, 3, 1, 0, 0);
@@ -2557,11 +2657,11 @@ unsafe fn draw(
    Ok(())
 }
 
-/// Uploads the theme's picture on its first frame, draws the shader's
-/// `state` pass into the buffer over `area` when it has one, setting the
-/// frame it reads, and returns the descriptor set the window pass reads the
-/// buffer and the picture through. Without a `state` pass, retires the
-/// buffer.
+/// Uploads the theme's picture on its first frame, records the params,
+/// draws the shader's `state` pass into the buffer over `area` when it has
+/// one, setting the frame it reads, and returns the descriptor sets the
+/// window pass reads the buffer, the picture and the params through.
+/// Without a `state` pass, retires the buffer.
 ///
 /// # Safety
 ///
@@ -2572,14 +2672,23 @@ unsafe fn feed(
    job: &Job,
    bytecode: &Bytecode,
    uniforms: &mut Uniforms,
-) -> Result<Option<u64>, String> {
+) -> Result<Sets, String> {
    // SAFETY: forwarded from the caller.
    let picture = unsafe { show(cmd, job.generation, bytecode.image.as_ref()) }?;
+   let params = if bytecode.params {
+      // SAFETY: forwarded from the caller.
+      Some(unsafe { write_params(cmd, &uniforms.param) }?)
+   } else {
+      None
+   };
    if bytecode.state_entry.is_none() {
       let frame = FRAMES.load(Ordering::Relaxed);
       // SAFETY: forwarded from the caller.
       unsafe { with_device(cmd, |known| known.retire_feedback(frame)) };
-      return Ok(picture.map(|(_, set)| set));
+      return Ok(Sets {
+         read: picture.map(|(_, set)| set),
+         params,
+      });
    }
    // SAFETY: forwarded from the caller.
    let state_pass = unsafe { state_pass(cmd) }?;
@@ -2600,7 +2709,7 @@ unsafe fn feed(
       Some(begin),
       Some(end),
       Some(bind),
-      Some(bind_sets),
+      Some(bind_set),
       Some(push),
       Some(draw),
       Some(set_viewport),
@@ -2641,7 +2750,6 @@ unsafe fn feed(
       clear_count:  1,
       clear_values: &raw const blank,
    };
-   let size = u32::try_from(size_of::<Uniforms>()).unwrap_or(0);
    // SAFETY: `cmd` records outside any pass; everything recorded is the
    // device's own and every struct outlives the call reading it.
    unsafe {
@@ -2650,16 +2758,11 @@ unsafe fn feed(
       }
       begin(cmd, &raw const into, SUBPASS_CONTENTS_INLINE);
       bind(cmd, PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-      bind_sets(
-         cmd,
-         PIPELINE_BIND_POINT_GRAPHICS,
-         layout,
-         0,
-         1,
-         &raw const turn.previous,
-         0,
-         std::ptr::null(),
-      );
+      let sets = Sets {
+         read: Some(turn.previous),
+         params,
+      };
+      bind_sets(cmd, bind_set, layout, sets);
       set_viewport(cmd, 0, 1, &raw const viewport);
       set_scissor(cmd, 0, 1, &raw const whole);
       push(
@@ -2667,7 +2770,7 @@ unsafe fn feed(
          layout,
          SHADER_STAGE_VERTEX | SHADER_STAGE_FRAGMENT,
          0,
-         size,
+         PUSH_SIZE,
          std::ptr::from_ref(&seen).cast(),
       );
       draw(cmd, 3, 1, 0, 0);
@@ -2684,7 +2787,10 @@ unsafe fn feed(
          set_scissor(cmd, 0, 1, &raw const scissor);
       }
    }
-   Ok(Some(turn.current))
+   Ok(Sets {
+      read: Some(turn.current),
+      params,
+   })
 }
 
 #[expect(
@@ -3620,25 +3726,283 @@ unsafe fn layouts(cmd: Handle) -> Result<(u64, u64), String> {
    // SAFETY: forwarded from the caller.
    let known = unsafe {
       with_device(cmd, |known| {
-         (known.layout, known.set_layout, known.handle, known.next)
+         (
+            known.layout,
+            known.set_layout,
+            known.handle,
+            known.next,
+            known.local_memory,
+         )
       })
    };
-   let (layout, set_layout, device, next) =
+   let (layout, set_layout, device, next, local_memory) =
       known.ok_or("the command buffer's device is unknown")?;
    if layout != 0 {
       return Ok((layout, set_layout));
    }
    let device = std::ptr::with_exposed_provenance_mut::<c_void>(device);
+   let mut params = Params::default();
    // SAFETY: `device` is live while it records.
-   let (layout, set_layout) = unsafe { create_layout(device, &next) }?;
+   let made = unsafe {
+      make_params(device, &next, local_memory, &mut params)
+         .and_then(|()| create_layout(device, &next, params.set_layout))
+   };
+   let (layout, set_layout) = match made {
+      Ok(made) => made,
+      Err(err) => {
+         // SAFETY: as above; nothing drew with it.
+         unsafe { params.destroy(device, &next) };
+         return Err(err);
+      },
+   };
    // SAFETY: forwarded from the caller.
    unsafe {
       with_device(cmd, |known| {
          known.layout = layout;
          known.set_layout = set_layout;
+         known.params = params;
       })
    };
    Ok((layout, set_layout))
+}
+
+/// Makes `params`' buffer, its memory and the set reading it, leaving what
+/// it made in `params` when it fails. `local_memory` holds the device's
+/// local memory types.
+///
+/// # Safety
+///
+/// `device` is live and `next` its next layer.
+unsafe fn make_params(
+   device: Handle,
+   next: &Next,
+   local_memory: u32,
+   params: &mut Params,
+) -> Result<(), String> {
+   let missing = || "the driver lacks a call the params need".to_owned();
+   let create_set_layout = next.create_set_layout.ok_or_else(missing)?;
+   let create_buffer = next.create_buffer.ok_or_else(missing)?;
+   let buffer_requirements = next.buffer_requirements.ok_or_else(missing)?;
+   let allocate = next.allocate_memory.ok_or_else(missing)?;
+   let bind_buffer_memory = next.bind_buffer_memory.ok_or_else(missing)?;
+   let create_pool = next.create_pool.ok_or_else(missing)?;
+   let allocate_sets = next.allocate_sets.ok_or_else(missing)?;
+   let update_sets = next.update_sets.ok_or_else(missing)?;
+   next.update_buffer.ok_or_else(missing)?;
+   next.pipeline_barrier.ok_or_else(missing)?;
+   // A call that fails leaves what it makes undefined, so that goes back to
+   // null before the cleanup would destroy it.
+   let made = |result: i32, out: &mut u64, what: &str| {
+      if result == SUCCESS {
+         Ok(())
+      } else {
+         *out = 0;
+         Err(format!("{what} failed for the params ({result})"))
+      }
+   };
+   let binding = SetLayoutBinding {
+      binding:  0,
+      kind:     DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      count:    1,
+      stages:   SHADER_STAGE_FRAGMENT,
+      samplers: std::ptr::null(),
+   };
+   let set_info = SetLayoutCreateInfo {
+      s_type:   ty::DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      next:     std::ptr::null(),
+      flags:    0,
+      count:    1,
+      bindings: &raw const binding,
+   };
+   let bytes = size_of::<crate::params::Block>() as u64;
+   let buffer_info = BufferCreateInfo {
+      s_type:       ty::BUFFER_CREATE_INFO,
+      next:         std::ptr::null(),
+      flags:        0,
+      size:         bytes,
+      usage:        BUFFER_USAGE_UNIFORM | BUFFER_USAGE_TRANSFER_DST,
+      sharing_mode: 0,
+      queue_count:  0,
+      queues:       std::ptr::null(),
+   };
+   let size = PoolSize {
+      kind:  DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+      count: 1,
+   };
+   let pool_info = PoolCreateInfo {
+      s_type:     ty::DESCRIPTOR_POOL_CREATE_INFO,
+      next:       std::ptr::null(),
+      flags:      0,
+      max_sets:   1,
+      size_count: 1,
+      sizes:      &raw const size,
+   };
+   let mut needs = MemoryRequirements {
+      size:      0,
+      alignment: 0,
+      type_bits: 0,
+   };
+   // SAFETY: forwarded from the caller; every out pointer is writable and
+   // every struct outlives the call reading it.
+   unsafe {
+      made(
+         create_set_layout(
+            device,
+            &raw const set_info,
+            std::ptr::null(),
+            &raw mut params.set_layout,
+         ),
+         &mut params.set_layout,
+         "vkCreateDescriptorSetLayout",
+      )?;
+      made(
+         create_buffer(
+            device,
+            &raw const buffer_info,
+            std::ptr::null(),
+            &raw mut params.buffer,
+         ),
+         &mut params.buffer,
+         "vkCreateBuffer",
+      )?;
+      buffer_requirements(device, params.buffer, &raw mut needs);
+      // Any memory will do on a device without local memory, like a CPU
+      // driver: only `vkCmdUpdateBuffer` writes it.
+      let kinds = if needs.type_bits & local_memory == 0 {
+         needs.type_bits
+      } else {
+         needs.type_bits & local_memory
+      };
+      if kinds == 0 {
+         return Err("no memory type fits the params".to_owned());
+      }
+      let memory_info = MemoryAllocateInfo {
+         s_type:     ty::MEMORY_ALLOCATE_INFO,
+         next:       std::ptr::null(),
+         size:       needs.size,
+         type_index: kinds.trailing_zeros(),
+      };
+      made(
+         allocate(
+            device,
+            &raw const memory_info,
+            std::ptr::null(),
+            &raw mut params.memory,
+         ),
+         &mut params.memory,
+         "vkAllocateMemory",
+      )?;
+      let bound = bind_buffer_memory(device, params.buffer, params.memory, 0);
+      if bound != SUCCESS {
+         return Err(format!(
+            "vkBindBufferMemory failed for the params ({bound})"
+         ));
+      }
+      made(
+         create_pool(
+            device,
+            &raw const pool_info,
+            std::ptr::null(),
+            &raw mut params.pool,
+         ),
+         &mut params.pool,
+         "vkCreateDescriptorPool",
+      )?;
+      let sets_info = SetAllocateInfo {
+         s_type:  ty::DESCRIPTOR_SET_ALLOCATE_INFO,
+         next:    std::ptr::null(),
+         pool:    params.pool,
+         count:   1,
+         layouts: &raw const params.set_layout,
+      };
+      made(
+         allocate_sets(device, &raw const sets_info, &raw mut params.set),
+         &mut params.set,
+         "vkAllocateDescriptorSets",
+      )?;
+      let buffer = BufferInfo {
+         buffer: params.buffer,
+         offset: 0,
+         range:  bytes,
+      };
+      let write = WriteSet {
+         s_type:      ty::WRITE_DESCRIPTOR_SET,
+         next:        std::ptr::null(),
+         set:         params.set,
+         binding:     0,
+         element:     0,
+         count:       1,
+         kind:        DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+         images:      std::ptr::null(),
+         buffers:     &raw const buffer,
+         texel_views: std::ptr::null(),
+      };
+      update_sets(device, 1, &raw const write, 0, std::ptr::null());
+   }
+   Ok(())
+}
+
+/// Records `block` into the device's params buffer, ordered after every
+/// draw before it that read the buffer and before every draw after it, and
+/// returns the set that reads it.
+///
+/// # Safety
+///
+/// `cmd` is a live command buffer outside any pass.
+unsafe fn write_params(cmd: Handle, block: &crate::params::Block) -> Result<u64, String> {
+   // SAFETY: forwarded from the caller.
+   unsafe { layouts(cmd) }?;
+   // SAFETY: forwarded from the caller.
+   let known = unsafe { with_device(cmd, |known| (known.params, known.next)) };
+   let (params, next) = known.ok_or("the command buffer's device is unknown")?;
+   let (Some(barrier), Some(update)) = (next.pipeline_barrier, next.update_buffer) else {
+      return Err("the driver has no vkCmdUpdateBuffer".to_owned());
+   };
+   let visible = MemoryBarrier {
+      s_type:     ty::MEMORY_BARRIER,
+      next:       std::ptr::null(),
+      src_access: ACCESS_TRANSFER_WRITE,
+      dst_access: ACCESS_UNIFORM_READ,
+   };
+   // SAFETY: `cmd` records outside any pass, the buffer is the device's own
+   // and holds all of `block`, and every struct outlives the call reading
+   // it.
+   unsafe {
+      // The frames before still read the old values: wait for them, which
+      // needs no memory barrier for a write after reads.
+      barrier(
+         cmd,
+         STAGE_FRAGMENT_SHADER,
+         STAGE_TRANSFER,
+         0,
+         0,
+         std::ptr::null(),
+         0,
+         std::ptr::null(),
+         0,
+         std::ptr::null(),
+      );
+      update(
+         cmd,
+         params.buffer,
+         0,
+         size_of::<crate::params::Block>() as u64,
+         std::ptr::from_ref(block).cast(),
+      );
+      barrier(
+         cmd,
+         STAGE_TRANSFER,
+         STAGE_FRAGMENT_SHADER,
+         0,
+         1,
+         (&raw const visible).cast(),
+         0,
+         std::ptr::null(),
+         0,
+         std::ptr::null(),
+      );
+   }
+   Ok(params.set)
 }
 
 /// The pipeline drawing `generation` into `render_pass`, built on first use.
@@ -3710,12 +4074,17 @@ unsafe fn pipeline(
 }
 
 /// The pipeline layout every background shares and its descriptor set
-/// layout, holding the buffer `state` draws and the theme's picture.
+/// layout, holding the buffer `state` draws and the theme's picture, with
+/// `params_layout` as set [`SPIRV_PARAM_SET`].
 ///
 /// # Safety
 ///
-/// `device` is live and `next` its next layer.
-unsafe fn create_layout(device: Handle, next: &Next) -> Result<(u64, u64), String> {
+/// `device` is live, `next` its next layer and `params_layout` its own.
+unsafe fn create_layout(
+   device: Handle,
+   next: &Next,
+   params_layout: u64,
+) -> Result<(u64, u64), String> {
    let (Some(create), Some(create_set_layout), Some(destroy_set_layout)) = (
       next.create_pipeline_layout,
       next.create_set_layout,
@@ -3757,14 +4126,16 @@ unsafe fn create_layout(device: Handle, next: &Next) -> Result<(u64, u64), Strin
    let range = PushConstantRange {
       stages: SHADER_STAGE_VERTEX | SHADER_STAGE_FRAGMENT,
       offset: 0,
-      size:   u32::try_from(size_of::<Uniforms>()).unwrap_or(0),
+      size:   PUSH_SIZE,
    };
+   let sets = [set_layout, params_layout];
+   const { assert!(SPIRV_PARAM_SET == 1) };
    let info = PipelineLayoutCreateInfo {
       s_type:         ty::PIPELINE_LAYOUT_CREATE_INFO,
       next:           std::ptr::null(),
       flags:          0,
-      set_count:      1,
-      sets:           &raw const set_layout,
+      set_count:      2,
+      sets:           sets.as_ptr(),
       constant_count: 1,
       constants:      &raw const range,
    };

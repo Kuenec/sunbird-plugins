@@ -871,19 +871,29 @@ pub struct Spirv {
    pub resolution:     u8,
    /// The picture the shader reads, when it reads one.
    pub image:          Option<Picture>,
+   /// Whether it reads `sunbird.param` from [`SPIRV_PARAM_SET`].
+   pub params:         bool,
 }
 
+/// The bytes of `sunbird` a Vulkan draw pushes: all of it but `param`.
+/// Vulkan only promises 128 bytes of push constants (RADV and llvmpipe give
+/// 256), so the params, up to 256 bytes more, go in a uniform buffer at
+/// [`SPIRV_PARAM_SET`] instead.
+#[cfg(any(target_os = "linux", test))]
+pub const PUSH_BYTES: usize = std::mem::offset_of!(Uniforms, param);
+/// The descriptor set Vulkan reads `sunbird.param` from, at binding 0. Set 0
+/// is made again for each buffer and picture, this one once per device.
+#[cfg(any(target_os = "linux", test))]
+pub const SPIRV_PARAM_SET: u32 = 1;
+
 /// Parses, validates and translates `source` to SPIR-V 1.0. `sunbird` moves
-/// to push constants, so a draw sets it with one command and binds no
-/// buffer. Y isn't flipped: wgpu draws with a flipped viewport, which the
-/// fullscreen triangle covers either way, and `@builtin(position)` already
-/// counts from the top left.
+/// to push constants, so a draw sets it with one command, and its `param`
+/// block to [`SPIRV_PARAM_SET`]. Y isn't flipped: wgpu draws with a flipped
+/// viewport, which the fullscreen triangle covers either way, and
+/// `@builtin(position)` already counts from the top left.
 #[cfg(any(target_os = "linux", test))]
 pub fn spirv(source: &ShaderSource, resolution: u8) -> Result<Spirv, ShaderError> {
-   use naga::{
-      AddressSpace,
-      back::spv,
-   };
+   use naga::back::spv;
    let (
       Checked {
          mut module,
@@ -893,13 +903,16 @@ pub fn spirv(source: &ShaderSource, resolution: u8) -> Result<Spirv, ShaderError
       },
       _,
    ) = check(source, resolution)?;
-   for (_, var) in module.global_variables.iter_mut() {
-      if var.binding == Some(SUNBIRD_BINDING) {
-         var.space = AddressSpace::Immediate;
-         var.binding = None;
-      }
-   }
-   let info = Validator::new(ValidationFlags::all(), Capabilities::IMMEDIATES)
+   let params = split_for_vulkan(&mut module)?;
+   // The private copy `split_for_vulkan` reads `sunbird` through counts as
+   // non-uniform, though it holds the same values `check` already proved
+   // uniform.
+   let flags = if params {
+      ValidationFlags::all() - ValidationFlags::CONTROL_FLOW_UNIFORMITY
+   } else {
+      ValidationFlags::all()
+   };
+   let info = Validator::new(flags, Capabilities::IMMEDIATES)
       .validate(&module)
       .map_err(|err| ShaderError::plain(format!("moving `sunbird` to push constants: {err}")))?;
    let options = spv::Options {
@@ -920,7 +933,127 @@ pub fn spirv(source: &ShaderSource, resolution: u8) -> Result<Spirv, ShaderError
       state_entry: state.as_deref().map(name).transpose()?,
       resolution,
       image: None,
+      params,
    })
+}
+
+/// Moves `sunbird` to push constants for SPIR-V. With `@param` tags, only
+/// its first [`PUSH_BYTES`] go there and `param` to a uniform buffer at
+/// [`SPIRV_PARAM_SET`] binding 0; `sunbird` becomes a private copy that each
+/// fragment entry point fills from both before the theme's code runs, so the
+/// theme reads it whole as before. Returns whether the module reads params.
+#[cfg(any(target_os = "linux", test))]
+fn split_for_vulkan(module: &mut Module) -> Result<bool, ShaderError> {
+   use naga::{
+      AddressSpace,
+      Block,
+      Expression,
+      GlobalVariable,
+      MemoryDecorations,
+      Span,
+      Statement,
+      Type,
+   };
+   let (sunbird, var) = module
+      .global_variables
+      .iter_mut()
+      .find(|(_, var)| var.binding == Some(SUNBIRD_BINDING))
+      .ok_or_else(|| ShaderError::plain("the prelude's `sunbird` is missing"))?;
+   var.binding = None;
+   let whole = var.ty;
+   let TypeInner::Struct { members, .. } = &module.types[whole].inner else {
+      return Err(ShaderError::plain("the prelude's `sunbird` isn't a struct"));
+   };
+   let Some(param) = members
+      .iter()
+      .position(|member| member.name.as_deref() == Some("param"))
+   else {
+      var.space = AddressSpace::Immediate;
+      return Ok(false);
+   };
+   var.space = AddressSpace::Private;
+   let offset = members[param].offset;
+   let block_ty = members[param].ty;
+   if usize::try_from(offset) != Ok(PUSH_BYTES) || param + 1 != members.len() {
+      return Err(ShaderError::plain(
+         "`sunbird.param` isn't where the uniforms put it",
+      ));
+   }
+   let pushed = members[..param].to_vec();
+   let fields = u32::try_from(param).map_err(|_| ShaderError::plain("`sunbird` is too big"))?;
+   let push_ty = module.types.insert(
+      Type {
+         name:  Some("SunbirdPush".to_owned()),
+         inner: TypeInner::Struct {
+            members: pushed,
+            span:    offset,
+         },
+      },
+      Span::UNDEFINED,
+   );
+   let [push, block] = [
+      ("sunbird_push", AddressSpace::Immediate, None, push_ty),
+      (
+         "sunbird_param",
+         AddressSpace::Uniform,
+         Some(ResourceBinding {
+            group:   SPIRV_PARAM_SET,
+            binding: 0,
+         }),
+         block_ty,
+      ),
+   ]
+   .map(|(name, space, binding, ty)| {
+      module.global_variables.append(
+         GlobalVariable {
+            name: Some(name.to_owned()),
+            space,
+            binding,
+            ty,
+            init: None,
+            memory_decorations: MemoryDecorations::empty(),
+         },
+         Span::UNDEFINED,
+      )
+   });
+   for entry in module
+      .entry_points
+      .iter_mut()
+      .filter(|entry| entry.stage == ShaderStage::Fragment)
+   {
+      let exprs = &mut entry.function.expressions;
+      let copy = exprs.append(Expression::GlobalVariable(sunbird), Span::UNDEFINED);
+      let push = exprs.append(Expression::GlobalVariable(push), Span::UNDEFINED);
+      let block = exprs.append(Expression::GlobalVariable(block), Span::UNDEFINED);
+      // Globals are in scope from the start; what reads them is emitted.
+      let start = exprs.len();
+      let mut components = Vec::with_capacity(param + 1);
+      for index in 0..fields {
+         let field = exprs.append(
+            Expression::AccessIndex { base: push, index },
+            Span::UNDEFINED,
+         );
+         components.push(exprs.append(Expression::Load { pointer: field }, Span::UNDEFINED));
+      }
+      components.push(exprs.append(Expression::Load { pointer: block }, Span::UNDEFINED));
+      let value = exprs.append(
+         Expression::Compose {
+            ty: whole,
+            components,
+         },
+         Span::UNDEFINED,
+      );
+      let fill = Block::from_vec(vec![
+         Statement::Emit(exprs.range_from(start)),
+         Statement::Store {
+            pointer: copy,
+            value,
+         },
+      ]);
+      let body = std::mem::replace(&mut entry.function.body, fill);
+      entry.function.body.extend_block(body);
+   }
+   Ok(true)
 }
 
 /// Metal Shading Language with every entry point, and the names naga gave
@@ -1704,6 +1837,95 @@ fn main(@builtin(position) pos: vec4f) -> @location(0) vec4f {
       compile(&translate(&shader, 100).expect("HLSL")).expect("D3DCompile");
       shader.params = Vec::new();
       assert!(check(&shader, 100).is_err(), "no @param, no sunbird.param");
+   }
+
+   /// A theme's params, in a shader reading them as `sunbird.param` from a
+   /// helper, from a copy of `sunbird` and in a branch on them that takes a
+   /// derivative.
+   fn reading_params() -> ShaderSource {
+      let given: Vec<_> = (0..16)
+         .map(|i| crate::params::parse(&format!("c{i} color #ffffff")).expect("param"))
+         .chain(crate::params::parse("speed number 1"))
+         .collect();
+      let mut shader = source(
+         "fn glow() -> vec3f { return sunbird.param.c15; }
+@fragment
+fn main(@builtin(position)           pos: vec4f) -> @location(0) vec4f {
+   let all = sunbird;
+   var color = glow() *           all.param.c0 * sunbird.time;
+   if all.param.c1.x > 0.5 {
+      color *=           fwidth(pos.x);
+   }
+   return vec4f(color, 1.0);
+}
+",
+      );
+      shader.params = crate::params::types(&given);
+      shader
+   }
+
+   #[test]
+   fn vulkan_pushes_at_most_128_bytes() {
+      // Every Vulkan device takes 128 bytes of push constants, and RADV and
+      // llvmpipe no more than 256.
+      const { assert!(PUSH_BYTES <= 128) };
+      let shader = reading_params();
+      // The number sits in the last color's fourth float.
+      assert_eq!(
+         shader.params.len(),
+         17,
+         "16 colors and a number fill the block"
+      );
+      let (Checked { mut module, .. }, _) = check(&shader, 100).expect("reads its params");
+      assert!(
+         split_for_vulkan(&mut module).expect("splits"),
+         "reads params"
+      );
+      let span = |space| {
+         let mut found = module
+            .global_variables
+            .iter()
+            .filter(|(_, var)| var.space == space);
+         let (_, var) = found.next().expect("one global");
+         assert!(found.next().is_none(), "only one global in {space:?}");
+         (
+            var.binding,
+            module.types[var.ty].inner.size(module.to_ctx()),
+         )
+      };
+      assert_eq!(
+         span(naga::AddressSpace::Immediate),
+         (None, u32::try_from(PUSH_BYTES).expect("small"))
+      );
+      let block = u32::try_from(size_of::<crate::params::Block>()).expect("small");
+      assert_eq!(
+         span(naga::AddressSpace::Uniform),
+         (
+            Some(ResourceBinding {
+               group:   SPIRV_PARAM_SET,
+               binding: 0,
+            }),
+            block
+         )
+      );
+      let spirv = spirv(&shader, 100).expect("SPIR-V");
+      assert!(spirv.params);
+      msl(&shader, 100).expect("Metal");
+      #[cfg(windows)]
+      compile(&translate(&shader, 100).expect("HLSL")).expect("D3DCompile");
+   }
+
+   #[test]
+   fn vulkan_pushes_all_of_sunbird_without_params() {
+      let (Checked { mut module, .. }, _) = check(&source(GLOW), 100).expect("valid shader");
+      assert!(!split_for_vulkan(&mut module).expect("moves sunbird"));
+      let pushed = module
+         .global_variables
+         .iter()
+         .find(|(_, var)| var.space == naga::AddressSpace::Immediate)
+         .map(|(_, var)| module.types[var.ty].inner.size(module.to_ctx()) as usize);
+      assert_eq!(pushed, Some(PUSH_BYTES));
+      assert!(!spirv(&source(GLOW), 100).expect("SPIR-V").params);
    }
 
    #[test]
