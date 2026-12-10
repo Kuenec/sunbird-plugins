@@ -110,6 +110,22 @@ impl Theme {
       self
    }
 
+   /// The named pictures the shader never reads, which usually means a file
+   /// name with spaces lost its quotes: `@image my wallpaper.png` names `my`.
+   pub fn unread_images(&self) -> impl Iterator<Item = &str> {
+      let code = self.shader.as_ref().map(|shader| shader.code.as_str());
+      self
+         .images
+         .iter()
+         .map(|(name, _)| name.as_str())
+         .filter(move |name| {
+            code.is_some_and(|code| {
+               !reads(code, &format!("sunbird_image_{name}"))
+                  && !reads(code, &format!("sunbird_cover_{name}"))
+            })
+         })
+   }
+
    /// The opaque clear standing in for a shader that can't draw: the theme's
    /// `background-base-lowest` (or the tertiary background Sunbird derives it
    /// from), else Discord's own base, in the theme's `@mode` (dark when it
@@ -457,10 +473,13 @@ fn strip_comments_and_meta(css: &str) -> (String, Theme) {
                meta.resolution = parse_resolution(value);
             },
             "image" => {
-               match named_image(value) {
-                  Some((name, image)) => push_image(&mut meta.images, name, image),
-                  None if meta.image.is_none() => meta.image = parse_image(value),
-                  None => {},
+               match image_tag(value) {
+                  Some((Some(name), image)) => push_image(&mut meta.images, name, image),
+                  Some((None, image)) if meta.image.is_none() => meta.image = parse_image(image),
+                  Some((None, _)) => {},
+                  None => {
+                     warn!("theme shader: can't read @image {value}, quote file names with spaces");
+                  },
                }
             },
             "param" => {
@@ -495,20 +514,32 @@ fn resolution_percent(percent: f64) -> Option<u8> {
    (percent >= 1.0).then(|| percent.round().clamp(25.0, 100.0) as u8)
 }
 
-/// Splits `@image <name> <file>` into its name and file, or `None` for the
-/// unnamed `@image <file>`. The file is one word, quoted or in `url(...)`,
-/// so an unquoted file name with more spaces stays one unnamed file, as it
-/// was before pictures had names.
-fn named_image(value: &str) -> Option<(&str, &str)> {
-   let (name, image) = value.trim().split_once(|c: char| c.is_ascii_whitespace())?;
-   let image = image.trim();
+/// Splits `@image [name] <file>` into its name, if any, and file. The file
+/// is `url(...)`, a quoted string or one bare word, as CSS writes one, so a
+/// file name with spaces needs quotes, and `None` means it had none.
+fn image_tag(value: &str) -> Option<(Option<&str>, &str)> {
+   let value = value.trim();
+   let (name, file) = match value.split_once(|c: char| c.is_ascii_whitespace()) {
+      Some((name, file)) if params::word(name) => (Some(name), file.trim()),
+      _ => (None, value),
+   };
+   let inner = file
+      .strip_prefix("url(")
+      .and_then(|inner| inner.strip_suffix(')'))
+      .map_or(file, str::trim);
    let quoted = ['"', '\'']
       .into_iter()
-      .any(|quote| image.len() >= 2 && image.starts_with(quote) && image.ends_with(quote));
-   let one = quoted
-      || (image.starts_with("url(") && image.ends_with(')'))
-      || !image.contains(|c: char| c.is_ascii_whitespace());
-   (params::word(name) && one).then_some((name, image))
+      .any(|quote| inner.len() >= 2 && inner.starts_with(quote) && inner.ends_with(quote));
+   (quoted || !inner.contains(|c: char| c.is_ascii_whitespace())).then_some((name, file))
+}
+
+/// Whether `code` reads `ident` or `ident_size` as a whole name.
+fn reads(code: &str, ident: &str) -> bool {
+   code.match_indices(ident).any(|(at, _)| {
+      let rest = &code[at + ident.len()..];
+      let rest = rest.strip_prefix("_size").unwrap_or(rest);
+      !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+   })
 }
 
 /// Adds the picture `image` names as `name`, unless the name can't be read
@@ -866,14 +897,55 @@ mod tests {
       let json = parse_json(r#"{ "images": { "moon": "moon.png", "size": "x.png" } }"#)
          .expect("json theme");
       assert_eq!(json.images, [("moon".to_owned(), "moon.png".to_owned())]);
-      let spaced = parse_css("/* @image forest at night.jpg */");
-      assert_eq!(spaced.image.as_deref(), Some("forest at night.jpg"));
-      assert!(spaced.images.is_empty());
+      // A file name with spaces needs quotes, as in CSS.
+      for unquoted in [
+         "forest at night.jpg",
+         "url(forest at night.jpg)",
+         "a b c d.png",
+      ] {
+         let spaced = parse_css(&format!("/* @image {unquoted} */"));
+         assert!(
+            spaced.image.is_none() && spaced.images.is_empty(),
+            "{unquoted}"
+         );
+      }
+      let quoted = parse_css("/* @image \"forest at night.jpg\" */");
+      assert_eq!(quoted.image.as_deref(), Some("forest at night.jpg"));
+      let wrapped = parse_css("/* @image url( 'night sky.jpg' ) */");
+      assert_eq!(wrapped.image.as_deref(), Some("night sky.jpg"));
+      let stars = parse_css("/* @image stars stars.png */");
+      assert_eq!(stars.images, [("stars".to_owned(), "stars.png".to_owned())]);
       let named = parse_css("/* @image forest url('night sky.jpg') */");
       assert_eq!(named.images, [(
          "forest".to_owned(),
          "night sky.jpg".to_owned()
       )]);
+   }
+
+   #[test]
+   fn names_the_pictures_the_shader_never_reads() {
+      let theme = parse_css(
+         "/**
+ * @image my wallpaper.png
+ * @image moon moon.png
+ * @image stars stars.png
+ * @image grass grass.png
+ */
+@shader background {
+   let m = sunbird_image_moon(p);
+   let s = sunbird_image_stars_size();
+   let g = sunbird_cover_grass(p);
+   let n = sunbird_image_mylar(p);
+}",
+      );
+      assert_eq!(theme.unread_images().collect::<Vec<_>>(), ["my"]);
+      // Without a shader nothing reads them, and nothing is worth a warning.
+      assert_eq!(
+         parse_css("/* @image my wallpaper.png */")
+            .unread_images()
+            .count(),
+         0
+      );
    }
 
    #[test]

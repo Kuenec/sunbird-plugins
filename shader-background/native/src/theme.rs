@@ -153,6 +153,12 @@ fn look(home: &Path, seen: &mut Option<Seen>) {
    } else {
       theme.merge(css::parse_css(&config.quick_css))
    };
+   for name in theme.unread_images() {
+      warn!(
+         "theme shader: the shader never reads @image {name} (sunbird_image_{name}), quote file \
+          names with spaces"
+      );
+   }
    if let Some(shader) = theme.shader.as_mut() {
       shader.params = params::types(&theme.params);
    }
