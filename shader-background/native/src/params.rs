@@ -432,15 +432,21 @@ const WGSL_RESERVED: [&str; 172] = [
 /// A WGSL name, not a keyword, that can't clash with what the prelude
 /// declares.
 fn identifier(name: &str) -> bool {
-   let mut chars = name.chars();
    name.len() <= MAX_NAME
       && !name.starts_with("__")
-      && chars
-         .next()
-         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-      && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+      && word(name)
       && WGSL_RESERVED.binary_search(&name).is_err()
       && name != "_"
+}
+
+/// Letters, digits and underscores, not starting with a digit: what can
+/// follow `sunbird_image_` in a name, keywords included.
+pub fn word(name: &str) -> bool {
+   let mut chars = name.chars();
+   chars
+      .next()
+      .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+      && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn finite(word: &str) -> Option<f64> {

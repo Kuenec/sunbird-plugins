@@ -102,9 +102,8 @@ impl Theme {
       }
       self.backdrop = overlay.backdrop.or(self.backdrop);
       self.mode = overlay.mode.or(self.mode);
-      if !overlay.params.is_empty() {
-         self.params = overlay.params;
-      }
+      // Sunbird neither shows nor saves settings for quick CSS's `@param`
+      // tags, so the theme's stay.
       self.root.extend(overlay.root);
       self.dark.extend(overlay.dark);
       self.light.extend(overlay.light);
@@ -497,18 +496,19 @@ fn resolution_percent(percent: f64) -> Option<u8> {
 }
 
 /// Splits `@image <name> <file>` into its name and file, or `None` for the
-/// unnamed `@image <file>`.
+/// unnamed `@image <file>`. The file is one word, quoted or in `url(...)`,
+/// so an unquoted file name with more spaces stays one unnamed file, as it
+/// was before pictures had names.
 fn named_image(value: &str) -> Option<(&str, &str)> {
-   let (name, image) = value.split_once(|c: char| c.is_ascii_whitespace())?;
-   identifier(name).then_some((name, image))
-}
-
-fn identifier(name: &str) -> bool {
-   name
-      .chars()
-      .next()
-      .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-      && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+   let (name, image) = value.trim().split_once(|c: char| c.is_ascii_whitespace())?;
+   let image = image.trim();
+   let quoted = ['"', '\'']
+      .into_iter()
+      .any(|quote| image.len() >= 2 && image.starts_with(quote) && image.ends_with(quote));
+   let one = quoted
+      || (image.starts_with("url(") && image.ends_with(')'))
+      || !image.contains(|c: char| c.is_ascii_whitespace());
+   (params::word(name) && one).then_some((name, image))
 }
 
 /// Adds the picture `image` names as `name`, unless the name can't be read
@@ -516,7 +516,7 @@ fn identifier(name: &str) -> bool {
 fn push_image(images: &mut Vec<(String, String)>, name: &str, image: &str) {
    // The prelude's own functions are `sunbird_image_size`, `_texel` and
    // `_texture`, and each name gets a `sunbird_image_<name>_size`.
-   let readable = identifier(name)
+   let readable = params::word(name)
       && name.len() <= 32
       && !name.starts_with("__")
       && !matches!(name, "size" | "texel" | "texture")
@@ -866,6 +866,14 @@ mod tests {
       let json = parse_json(r#"{ "images": { "moon": "moon.png", "size": "x.png" } }"#)
          .expect("json theme");
       assert_eq!(json.images, [("moon".to_owned(), "moon.png".to_owned())]);
+      let spaced = parse_css("/* @image forest at night.jpg */");
+      assert_eq!(spaced.image.as_deref(), Some("forest at night.jpg"));
+      assert!(spaced.images.is_empty());
+      let named = parse_css("/* @image forest url('night sky.jpg') */");
+      assert_eq!(named.images, [(
+         "forest".to_owned(),
+         "night sky.jpg".to_owned()
+      )]);
    }
 
    #[test]
@@ -892,6 +900,15 @@ mod tests {
       assert_eq!(merged.shader.map(|s| s.code), Some(" b ".to_owned()));
       assert_eq!(merged.resolution, Some(50));
       assert_eq!(merged.image.as_deref(), Some("b.png"));
+   }
+
+   #[test]
+   fn quick_css_keeps_the_themes_params() {
+      let theme = parse_css("/* @param glow color #ff0000 */");
+      let quick = parse_css("/* @param speed number 1 */");
+      let merged = theme.clone().merge(quick);
+      assert_eq!(merged.params, theme.params);
+      assert_eq!(merged.params.len(), 1);
    }
 
    #[test]
