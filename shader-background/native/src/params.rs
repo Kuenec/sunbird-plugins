@@ -12,7 +12,8 @@
 //! color as `vec3f` (0 to 1), a switch as `f32` (1 on, 0 off) and a select
 //! as the `u32` index of the picked option, the first by default. They fill
 //! [`Block`], after the fields every shader gets, laid out as WGSL lays out a
-//! uniform struct.
+//! uniform struct. The label after each is for the Themes tab, so it isn't
+//! kept here.
 
 use std::{
    collections::BTreeMap,
@@ -23,10 +24,7 @@ use std::{
    },
 };
 
-use serde::{
-   Deserialize,
-   Serialize,
-};
+use serde::Deserialize;
 
 /// What the parameters fill in the uniforms: 16 `vec4f`, 256 bytes.
 pub type Block = [[f32; 4]; 16];
@@ -40,28 +38,26 @@ const MAX_OPTIONS: usize = 16;
 const MAX_NAME: usize = 32;
 
 /// One `@param` tag.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Param {
-   pub name:  String,
-   #[serde(default)]
-   pub label: String,
+   pub name: String,
    #[serde(flatten)]
-   pub kind:  Kind,
+   pub kind: Kind,
 }
 
 /// What a parameter holds, with its default.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum Kind {
    Number {
       default: f64,
-      #[serde(default, skip_serializing_if = "Option::is_none")]
+      #[serde(default)]
       min:     Option<f64>,
-      #[serde(default, skip_serializing_if = "Option::is_none")]
+      #[serde(default)]
       max:     Option<f64>,
    },
    Color {
-      #[serde(with = "hex")]
+      #[serde(deserialize_with = "deserialize_hex")]
       default: [u8; 3],
    },
    Switch {
@@ -114,25 +110,22 @@ impl Kind {
 }
 
 /// Reads one `@param` tag's value: a name, a kind, the default (the options
-/// of a select), a `min..max` range for a number, then the label.
+/// of a select), a `min..max` range for a number, then the label, which is
+/// left to the Themes tab.
 #[must_use]
 pub fn parse(value: &str) -> Option<Param> {
    let mut words = value.split_whitespace();
    let name = words.next().filter(|name| identifier(name))?.to_owned();
    let kind = words.next()?.to_ascii_lowercase();
    let first = words.next()?;
-   let mut rest: Vec<&str> = words.collect();
    let kind = match kind.as_str() {
       "number" => {
          let default = finite(first)?;
-         let range = rest
-            .first()
+         let range = words
+            .next()
             .and_then(|word| word.split_once(".."))
             .and_then(|(min, max)| Some((finite(min)?, finite(max)?)))
             .filter(|(min, max)| min < max);
-         if range.is_some() {
-            rest.remove(0);
-         }
          let (min, max) = range.unzip();
          Kind::Number {
             default: within(default, min, max),
@@ -167,16 +160,7 @@ pub fn parse(value: &str) -> Option<Param> {
       },
       _ => return None,
    };
-   let label = rest.join(" ");
-   Some(Param {
-      label: if label.is_empty() {
-         name.clone()
-      } else {
-         label
-      },
-      name,
-      kind,
-   })
+   Some(Param { name, kind })
 }
 
 /// Adds `param` to `params` unless it breaks a rule `parse` keeps (a
@@ -237,9 +221,6 @@ fn checked(mut param: Param) -> Option<Param> {
          }
       },
       Kind::Color { .. } | Kind::Switch { .. } => {},
-   }
-   if param.label.trim().is_empty() {
-      param.label.clone_from(&param.name);
    }
    Some(param)
 }
@@ -468,24 +449,9 @@ fn parse_hex(word: &str) -> Option<[u8; 3]> {
    Some([r, g, b])
 }
 
-mod hex {
-   use serde::{
-      Deserialize,
-      Deserializer,
-      Serializer,
-   };
-
-   pub fn serialize<S: Serializer>(color: &[u8; 3], out: S) -> Result<S::Ok, S::Error> {
-      out.serialize_str(&format!(
-         "#{:02x}{:02x}{:02x}",
-         color[0], color[1], color[2]
-      ))
-   }
-
-   pub fn deserialize<'de, D: Deserializer<'de>>(input: D) -> Result<[u8; 3], D::Error> {
-      let text = String::deserialize(input)?;
-      super::parse_hex(&text).ok_or_else(|| serde::de::Error::custom("not a #rrggbb color"))
-   }
+fn deserialize_hex<'de, D: serde::Deserializer<'de>>(input: D) -> Result<[u8; 3], D::Error> {
+   let text = String::deserialize(input)?;
+   parse_hex(&text).ok_or_else(|| serde::de::Error::custom("not a #rrggbb color"))
 }
 
 /// Where each parameter starts in [`Block`], in bytes, keeping those that
@@ -637,7 +603,6 @@ mod tests {
       ])
       .try_into()
       .expect("four");
-      assert_eq!(speed.label, "Speed of the blobs");
       assert_eq!(speed.kind, Kind::Number {
          default: 1.0,
          min:     Some(0.25),
@@ -646,7 +611,6 @@ mod tests {
       assert_eq!(glow.kind, Kind::Color {
          default: [255, 136, 0],
       });
-      assert_eq!(trails.label, "trails");
       assert_eq!(trails.kind, Kind::Switch { default: false });
       assert_eq!(mood.kind, Kind::Select {
          options: vec!["calm".to_owned(), "wild".to_owned()],
@@ -694,11 +658,10 @@ mod tests {
    }
 
    #[test]
-   fn a_number_without_a_range_keeps_its_label() {
+   fn a_number_without_a_range_has_none() {
       let [speed] = params(&["speed number 2.5 How fast"])
          .try_into()
          .expect("one");
-      assert_eq!(speed.label, "How fast");
       assert_eq!(speed.kind, Kind::Number {
          default: 2.5,
          min:     None,
@@ -777,18 +740,6 @@ mod tests {
    }
 
    #[test]
-   fn round_trips_as_json() {
-      let all = params(&["glow color #ff7a3c Glow", "speed number 1 0..4 Speed"]);
-      let text = serde_json::to_string(&all).expect("json");
-      assert_eq!(
-         text,
-         r##"[{"name":"glow","label":"Glow","kind":"color","default":"#ff7a3c"},{"name":"speed","label":"Speed","kind":"number","default":1.0,"min":0.0,"max":4.0}]"##
-      );
-      let back: Vec<Param> = serde_json::from_str(&text).expect("back");
-      assert_eq!(back, all);
-   }
-
-   #[test]
    fn checks_what_a_theme_json_gives() {
       let given: Vec<Param> = serde_json::from_str(
          r#"[
@@ -806,27 +757,24 @@ mod tests {
       }
       assert_eq!(kept, vec![
          Param {
-            name:  "speed".to_owned(),
-            label: "speed".to_owned(),
-            kind:  Kind::Number {
+            name: "speed".to_owned(),
+            kind: Kind::Number {
                default: 9.0,
                min:     None,
                max:     None,
             },
          },
          Param {
-            name:  "glow".to_owned(),
-            label: "glow".to_owned(),
-            kind:  Kind::Number {
+            name: "glow".to_owned(),
+            kind: Kind::Number {
                default: 2.0,
                min:     Some(0.0),
                max:     Some(2.0),
             },
          },
          Param {
-            name:  "fog".to_owned(),
-            label: "fog".to_owned(),
-            kind:  Kind::Switch { default: true },
+            name: "fog".to_owned(),
+            kind: Kind::Switch { default: true },
          },
       ]);
    }

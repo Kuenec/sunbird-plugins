@@ -930,9 +930,8 @@ mod tests {
          })
       );
       assert_eq!(theme.params, vec![Param {
-         name:  "glow".to_owned(),
-         label: "glow".to_owned(),
-         kind:  params::Kind::Color {
+         name: "glow".to_owned(),
+         kind: params::Kind::Color {
             default: [0x33, 0x66, 0],
          },
       }]);
