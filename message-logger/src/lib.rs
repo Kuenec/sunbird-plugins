@@ -173,6 +173,7 @@ enum Hook {
    RemoveDeleted,
    ClearLogs,
    Fill,
+   DeletedText,
 }
 
 const RED: u32 = 0xFFF23F43;
@@ -235,6 +236,7 @@ thread_local! {
    static INTERCEPTORS: RefCell<Vec<sunbird::plugin::discord::Interceptor>> = const { RefCell::new(Vec::new()) };
    static HISTORY: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static DELETED: RefCell<Option<Decorator>> = const { RefCell::new(None) };
+   static DELETED_TEXT: RefCell<Option<Decorator>> = const { RefCell::new(None) };
    static MENU: RefCell<Vec<Action>> = const { RefCell::new(Vec::new()) };
    static NAMES: RefCell<Names> = RefCell::new(Names::default());
    /// Whether the host draws Discord markup under messages, naming mentions
@@ -245,6 +247,7 @@ thread_local! {
 /// The decoration whose text the host draws as Discord markup. Hosts from
 /// before it refuse the name, and then this plugin draws plain text itself.
 const MARKUP: &str = "message-content-markup";
+const BODY_TEXT: &str = "message-text";
 
 /// Names for the mentions in edit history, read from Phoenix's cache once each.
 #[derive(Default)]
@@ -783,11 +786,13 @@ fn mark_deleted(id: u64, channel: Option<u64>, guild: Option<u64>) -> bool {
       return false;
    };
    // Invalidation requests a redraw without queuing a synthetic gateway update.
-   DELETED.with_borrow(|decorator| {
-      if let Some(decorator) = decorator.as_ref() {
-         decorator.invalidate(Some(id));
-      }
-   });
+   for decorator in [&DELETED, &DELETED_TEXT] {
+      decorator.with_borrow(|decorator| {
+         if let Some(decorator) = decorator.as_ref() {
+            decorator.invalidate(Some(id));
+         }
+      });
+   }
    if history {
       HISTORY.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
@@ -964,7 +969,7 @@ fn unmark_deleted(id: u64) {
 }
 
 fn redraw(id: u64) {
-   for decorator in [&HISTORY, &DELETED] {
+   for decorator in [&HISTORY, &DELETED, &DELETED_TEXT] {
       decorator.with_borrow(|decorator| {
          if let Some(decorator) = decorator.as_ref() {
             decorator.invalidate(Some(id));
@@ -1237,8 +1242,12 @@ impl Plugin for MessageLogger {
             )
          },
       };
+      let deleted_text = desktop()
+         .then(|| decorate(Hook::DeletedText.into(), BODY_TEXT, 1).ok())
+         .flatten();
       HISTORY.set(Some(history));
       DELETED.set(Some(deleted));
+      DELETED_TEXT.set(deleted_text);
       // Clear shows only on messages this plugin keeps something for, rather
       // than on every message.
       let menu = [
@@ -1517,6 +1526,10 @@ impl Plugin for MessageLogger {
          },
          Hook::Deleted => {
             let at = entry.deleted_at?;
+            let red_text = DELETED_TEXT.with_borrow(Option::is_some);
+            if red_text && !entry.content.trim().is_empty() {
+               return None;
+            }
             Some(Rendered {
                pieces: vec![Piece {
                   text:  if HOST_MARKUP.get() {
@@ -1527,6 +1540,13 @@ impl Plugin for MessageLogger {
                   color: Some(RED),
                   icons: Vec::new(),
                }],
+               tint:   (!red_text).then_some(RED),
+            })
+         },
+         Hook::DeletedText => {
+            entry.deleted_at?;
+            Some(Rendered {
+               pieces: Vec::new(),
                tint:   Some(RED),
             })
          },
@@ -1710,7 +1730,7 @@ impl Plugin for MessageLogger {
          | OptionsKey::IgnoreUsers
          | OptionsKey::IgnoreChannels
          | OptionsKey::IgnoreGuilds => {
-            for decorator in [&HISTORY, &DELETED] {
+            for decorator in [&HISTORY, &DELETED, &DELETED_TEXT] {
                decorator.with_borrow(|decorator| {
                   if let Some(decorator) = decorator.as_ref() {
                      decorator.invalidate(None);
